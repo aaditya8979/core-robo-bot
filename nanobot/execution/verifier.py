@@ -1,0 +1,238 @@
+"""Independent post-condition OS and protocol receipt verification."""
+
+from __future__ import annotations
+
+import json
+import platform
+import shutil
+import sqlite3
+import subprocess
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+
+@dataclass(frozen=True)
+class VerifiedReceipt:
+    ok: bool
+    tool_name: str
+    action: str
+    verified_by: str
+    evidence: str
+    pid: int | None = None
+    latency_ms: float = 0.0
+    error_code: str | None = None
+    error_message: str | None = None
+
+    def to_json(self) -> str:
+        return json.dumps(asdict(self), ensure_ascii=False)
+
+
+_APP_PROCESS_ALIASES: dict[str, tuple[str, ...]] = {
+    "youtube": ("Google Chrome", "Safari", "Brave Browser", "Arc", "Firefox", "chrome", "safari"),
+    "gmail": ("Google Chrome", "Safari", "Brave Browser", "Arc", "Firefox", "Mail", "chrome", "safari"),
+    "whatsapp": ("WhatsApp", "WhatsApp.exe", "Google Chrome", "Safari"),
+    "camera": ("Photo Booth", "FaceTime", "WindowsCamera", "cheese", "Snapshot"),
+    "chrome": ("Google Chrome", "chrome", "chromium"),
+    "google chrome": ("Google Chrome", "chrome", "chromium"),
+    "safari": ("Safari",),
+    "finder": ("Finder",),
+    "terminal": ("Terminal", "iTerm2", "WindowsTerminal", "gnome-terminal", "konsole"),
+    "notes": ("Notes",),
+    "spotify": ("Spotify",),
+    "code": ("Code", "Electron", "Visual Studio Code"),
+    "visual studio code": ("Code", "Electron", "Visual Studio Code"),
+    "calculator": ("Calculator", "calc.exe", "gnome-calculator"),
+    "calendar": ("Calendar",),
+    "messages": ("Messages",),
+}
+
+ProbeRunner = Callable[[list[str]], tuple[int, str]]
+
+
+def _default_probe_runner(cmd: list[str]) -> tuple[int, str]:
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3.0, check=False)
+    return proc.returncode, (proc.stdout or proc.stderr or "").strip()
+
+
+class PostConditionVerifier:
+    """Verifies real side effects via OS/protocol probes and persists traces for cloud tuning."""
+
+    def __init__(
+        self,
+        db_path: str | Path,
+        *,
+        probe_runner: ProbeRunner | None = None,
+        system_name: str | None = None,
+    ) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._run_probe = probe_runner or _default_probe_runner
+        self._system = system_name or platform.system()
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path))
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_schema(self) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS execution_receipts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts REAL NOT NULL,
+                    user_prompt TEXT NOT NULL,
+                    tool_name TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    args_json TEXT NOT NULL,
+                    ok INTEGER NOT NULL,
+                    verified_by TEXT NOT NULL,
+                    evidence TEXT NOT NULL,
+                    pid INTEGER,
+                    latency_ms REAL NOT NULL,
+                    error_code TEXT,
+                    error_message TEXT
+                )
+                """
+            )
+
+    def verify_app_running(self, app_name: str, *, t0: float | None = None) -> VerifiedReceipt:
+        start = t0 if t0 is not None else time.perf_counter()
+        key = app_name.strip().lower()
+        candidates = _APP_PROCESS_ALIASES.get(key, (app_name.strip(),))
+
+        if self._system == "Darwin":
+            for cand in candidates:
+                rc, out = self._run_probe(["pgrep", "-ix", cand])
+                if rc == 0 and out:
+                    first_pid = int(out.splitlines()[0].strip()) if out.splitlines()[0].strip().isdigit() else None
+                    return VerifiedReceipt(
+                        ok=True,
+                        tool_name="desktop_control",
+                        action="open_app",
+                        verified_by="darwin_pgrep",
+                        evidence=f"Active process '{cand}' found",
+                        pid=first_pid,
+                        latency_ms=round((time.perf_counter() - start) * 1000.0, 2),
+                    )
+            if shutil.which("osascript"):
+                rc, out = self._run_probe([
+                    "osascript",
+                    "-e",
+                    'tell application "System Events" to get name of first application process whose frontmost is true',
+                ])
+                if rc == 0 and any(c.lower() in out.lower() for c in candidates):
+                    return VerifiedReceipt(
+                        ok=True,
+                        tool_name="desktop_control",
+                        action="open_app",
+                        verified_by="darwin_frontmost",
+                        evidence=f"Frontmost window is '{out}'",
+                        latency_ms=round((time.perf_counter() - start) * 1000.0, 2),
+                    )
+        elif self._system == "Windows":
+            rc, out = self._run_probe(["tasklist"])
+            if rc == 0 and any(c.lower() in out.lower() for c in candidates):
+                return VerifiedReceipt(
+                    ok=True,
+                    tool_name="desktop_control",
+                    action="open_app",
+                    verified_by="windows_tasklist",
+                    evidence=f"Matched running task for '{app_name}'",
+                    latency_ms=round((time.perf_counter() - start) * 1000.0, 2),
+                )
+        else:
+            for cand in candidates:
+                rc, out = self._run_probe(["pgrep", "-if", cand])
+                if rc == 0 and out:
+                    first_pid = int(out.splitlines()[0].strip()) if out.splitlines()[0].strip().isdigit() else None
+                    return VerifiedReceipt(
+                        ok=True,
+                        tool_name="desktop_control",
+                        action="open_app",
+                        verified_by="linux_pgrep",
+                        evidence=f"Matched process '{cand}'",
+                        pid=first_pid,
+                        latency_ms=round((time.perf_counter() - start) * 1000.0, 2),
+                    )
+
+        return VerifiedReceipt(
+            ok=False,
+            tool_name="desktop_control",
+            action="open_app",
+            verified_by="process_probe_failed",
+            evidence=f"No running process found matching {list(candidates)}",
+            latency_ms=round((time.perf_counter() - start) * 1000.0, 2),
+            error_code="APP_NOT_DETECTED",
+            error_message=f"Could not verify launch of '{app_name}' on {self._system}.",
+        )
+
+    def verify_command_receipt(
+        self,
+        *,
+        tool_name: str,
+        action: str,
+        return_code: int,
+        stdout_text: str,
+        t0: float | None = None,
+    ) -> VerifiedReceipt:
+        start = t0 if t0 is not None else time.perf_counter()
+        ok = return_code == 0
+        return VerifiedReceipt(
+            ok=ok,
+            tool_name=tool_name,
+            action=action,
+            verified_by="os_exit_code",
+            evidence=stdout_text[:240] or f"exit_code={return_code}",
+            latency_ms=round((time.perf_counter() - start) * 1000.0, 2),
+            error_code=None if ok else "NON_ZERO_EXIT",
+            error_message=None if ok else (stdout_text[:240] or f"Command exited with {return_code}"),
+        )
+
+    def record_receipt(
+        self,
+        receipt: VerifiedReceipt,
+        *,
+        user_prompt: str = "",
+        args: dict[str, Any] | None = None,
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO execution_receipts (
+                    ts, user_prompt, tool_name, action, args_json, ok,
+                    verified_by, evidence, pid, latency_ms, error_code, error_message
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    time.time(),
+                    user_prompt,
+                    receipt.tool_name,
+                    receipt.action,
+                    json.dumps(args or {}, ensure_ascii=False),
+                    1 if receipt.ok else 0,
+                    receipt.verified_by,
+                    receipt.evidence,
+                    receipt.pid,
+                    receipt.latency_ms,
+                    receipt.error_code,
+                    receipt.error_message,
+                ),
+            )
+
+    def list_failures(self, *, limit: int = 200) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT ts, user_prompt, tool_name, action, args_json, error_code, error_message, evidence
+                FROM execution_receipts
+                WHERE ok = 0
+                ORDER BY ts DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
