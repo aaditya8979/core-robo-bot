@@ -141,6 +141,14 @@ class ESP32VoiceBridge:
         self._devices.clear()
         self._buffers.clear()
 
+    def connected_device_ids(self) -> list[str]:
+        """Return currently connected WebSocket satellite device identifiers."""
+        return sorted(self._devices.keys())
+
+    def pending_buffer_bytes(self) -> int:
+        """Return total buffered audio bytes across connected devices."""
+        return sum(len(buf) for buf in self._buffers.values())
+
     async def send_reply(self, device_id: str, text: str, *, ticket_id: str | None = None) -> bool:
         ws = self._devices.get(device_id)
         if ws is None:
