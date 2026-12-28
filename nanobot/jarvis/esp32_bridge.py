@@ -218,6 +218,22 @@ class ESP32VoiceBridge:
             if state == "stop":
                 transcript = await self._flush_audio_buffer(device_id)
                 return {"type": "stt", "text": transcript}
+            if state == "cancel":
+                self._buffers.pop(device_id, None)
+                return {"type": "listen_ack", "state": "cancelled"}
+
+        if msg_type == "status":
+            pending_count = len(self.permission_gate.list_pending()) if self.permission_gate is not None else 0
+            return {
+                "type": "status",
+                "connected_devices": len(self._devices),
+                "buffered_bytes": len(self._buffers.get(device_id, b"")),
+                "pending_tickets": pending_count,
+            }
+
+        if msg_type == "list_tickets":
+            pending = self.permission_gate.list_pending() if self.permission_gate is not None else []
+            return {"type": "tickets", "count": len(pending), "pending": pending}
 
         if msg_type == "text_command":
             cmd_text = str(msg.get("text") or "").strip()
