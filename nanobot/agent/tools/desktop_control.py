@@ -172,6 +172,17 @@ class DesktopControlTool(Tool):
         if action == "get_frontmost_app":
             return self.verifier.probe_frontmost_app()
 
+        if action in ("check_app_running", "open_app", "focus_window", "open_url") and not target:
+            return VerifiedReceipt(
+                ok=False,
+                tool_name=self.name,
+                action=action,
+                verified_by="input_validation",
+                evidence="Empty target provided",
+                error_code="MISSING_TARGET",
+                error_message=f"Target is required for action={action!r}.",
+            )
+
         if action == "check_app_running":
             return self.verifier.verify_app_running(target, action="check_app_running")
 
