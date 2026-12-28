@@ -154,6 +154,7 @@ def select_top_k_tool_names(
         add("meeting_worker")
         add("cron")
     if any(k in low for k in ("mail", "gmail", "email", "inbox", "padh", "reply", "whatsapp", "message", "text", "bhej", "msg")):
+        add("email_check")
         add("message")
         add("desktop_control")
         add("permission_confirm")

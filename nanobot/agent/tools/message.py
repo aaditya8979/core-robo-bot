@@ -14,6 +14,7 @@ from nanobot.agent.tools.schema import ArraySchema, StringSchema, tool_parameter
 from nanobot.bus.delivery import DeliveryRequest
 from nanobot.bus.events import OutboundMessage
 from nanobot.config.paths import get_workspace_path
+from nanobot.security.permission_gate import GateStatus, PermissionGate
 from nanobot.security.workspace_access import current_tool_workspace
 
 
@@ -60,6 +61,9 @@ def capture_message_reply(
             ArraySchema(StringSchema("Button label")),
             description="Optional: inline keyboard buttons as list of rows, each row is list of button labels.",
         ),
+        ticket_id=StringSchema(
+            "Optional approved PermissionGate ticket_id required when external message confirmation is enabled."
+        ),
         required=["content"],
     )
 )
@@ -72,12 +76,14 @@ class MessageTool(Tool):
         default_message_id: str | None = None,
         workspace: str | Path | None = None,
         restrict_to_workspace: bool = False,
+        permission_gate: PermissionGate | None = None,
     ):
         self._send_callback = send_callback
         self._workspace = (
             Path(workspace).expanduser() if workspace is not None else get_workspace_path()
         )
         self._restrict_to_workspace = restrict_to_workspace
+        self._permission_gate = permission_gate
         self._fallback_channel = default_channel
         self._fallback_chat_id = default_chat_id
         self._fallback_message_id = default_message_id
@@ -86,10 +92,16 @@ class MessageTool(Tool):
     @classmethod
     def create(cls, ctx: ToolContext) -> Tool:
         send_callback = ctx.bus.publish_outbound if ctx.bus else None
+        gate = (
+            PermissionGate(Path(ctx.workspace) / "jarvis_state.db")
+            if getattr(ctx.config, "enforce_external_message_gate", False)
+            else None
+        )
         return cls(
             send_callback=send_callback,
             workspace=ctx.workspace,
             restrict_to_workspace=ctx.config.restrict_to_workspace,
+            permission_gate=gate,
         )
 
     def set_send_callback(self, callback: Callable[[OutboundMessage], Awaitable[None]]) -> None:
@@ -197,6 +209,27 @@ class MessageTool(Tool):
 
         if not self._send_callback:
             return ToolResult.error("Error: Message sending not configured")
+
+        ticket_id = kwargs.get("ticket_id")
+        if self._permission_gate is not None and not same_target:
+            decision = self._permission_gate.evaluate(
+                tool_name=self.name,
+                args={"channel": channel, "chat_id": chat_id, "content": content},
+                channel=default_channel or "local",
+                chat_id=default_chat_id or "default",
+                action_summary=f"Send message via {channel} to {chat_id}",
+                ticket_id=str(ticket_id) if ticket_id else None,
+            )
+            if decision.status is GateStatus.DENIED:
+                return ToolResult.error(decision.reason, error_code="PERMISSION_DENIED")
+            if decision.status is GateStatus.REQUIRES_CONFIRMATION:
+                import json
+
+                return json.dumps({
+                    "status": "requires_confirmation",
+                    "ticket_id": decision.ticket_id,
+                    "reason": decision.reason,
+                })
 
         if media:
             try:
