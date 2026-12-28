@@ -1,0 +1,58 @@
+{
+  "agents": {
+    "defaults": {
+      "workspace": "./workspace",
+      "bot_name": "JarvisCore",
+      "provider": "vllm",
+      "model": "Qwen/Qwen2.5-7B-Instruct",
+      "context_window_tokens": 32768,
+      "max_tokens": 2048,
+      "temperature": 0.1,
+      "max_tool_iterations": 10,
+      "max_tool_result_chars": 4000,
+      "fallback_models": [
+        {
+          "provider": "ollama",
+          "model": "qwen3:4b",
+          "context_window_tokens": 8192,
+          "max_tokens": 1024,
+          "temperature": 0.1
+        }
+      ]
+    }
+  },
+  "providers": {
+    "vllm": {
+      "api_base": "https://your-cloud-vllm-endpoint/v1",
+      "api_key": "CHANGE_ME_OWN_CLOUD_KEY"
+    },
+    "ollama": {
+      "api_base": "http://127.0.0.1:11434/v1",
+      "api_key": "ollama"
+    }
+  },
+  "channels": {
+    "websocket": {
+      "enabled": true
+    },
+    "email": {
+      "enabled": false,
+      "consentGranted": false,
+      "imapHost": "imap.gmail.com",
+      "imapPort": 993,
+      "imapUsername": "",
+      "smtpHost": "smtp.gmail.com",
+      "smtpPort": 587,
+      "smtpUsername": "",
+      "fromAddress": "",
+      "autoReplyEnabled": false
+    }
+  },
+  "tools": {
+    "restrict_to_workspace": false,
+    "exec": {
+      "enable": true,
+      "max_runtime": 30
+    }
+  }
+}

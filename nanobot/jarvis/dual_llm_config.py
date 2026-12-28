@@ -1,0 +1,97 @@
+"""Dual Cloud vLLM + Local Ollama fallback configuration builder for core/."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+
+def build_jarvis_config_dict(
+    *,
+    workspace: str = "./workspace",
+    cloud_vllm_api_base: str = "https://your-cloud-vllm-endpoint/v1",
+    cloud_vllm_api_key: str = "CHANGE_ME_OWN_CLOUD_KEY",
+    cloud_model: str = "Qwen/Qwen2.5-7B-Instruct",
+    local_ollama_api_base: str = "http://127.0.0.1:11434/v1",
+    local_fallback_model: str = "qwen3:4b",
+    email_imap_host: str = "imap.gmail.com",
+    email_smtp_host: str = "smtp.gmail.com",
+    email_address: str = "",
+) -> dict[str, Any]:
+    """Generate a nanobot Config dictionary tuned for 3B-7B Cloud primary + Ollama local backup."""
+    return {
+        "agents": {
+            "defaults": {
+                "workspace": workspace,
+                "bot_name": "JarvisCore",
+                "provider": "vllm",
+                "model": cloud_model,
+                "context_window_tokens": 32768,
+                "max_tokens": 2048,
+                "temperature": 0.1,
+                "max_tool_iterations": 10,
+                "max_tool_result_chars": 4000,
+                "fallback_models": [
+                    {
+                        "provider": "ollama",
+                        "model": local_fallback_model,
+                        "context_window_tokens": 8192,
+                        "max_tokens": 1024,
+                        "temperature": 0.1,
+                    }
+                ],
+            }
+        },
+        "providers": {
+            "vllm": {
+                "api_base": cloud_vllm_api_base,
+                "api_key": cloud_vllm_api_key,
+            },
+            "ollama": {
+                "api_base": local_ollama_api_base,
+                "api_key": "ollama",
+            },
+        },
+        "channels": {
+            "websocket": {
+                "enabled": True,
+            },
+            "email": {
+                "enabled": bool(email_address),
+                "consentGranted": bool(email_address),
+                "imapHost": email_imap_host,
+                "imapPort": 993,
+                "imapUsername": email_address,
+                "smtpHost": email_smtp_host,
+                "smtpPort": 587,
+                "smtpUsername": email_address,
+                "fromAddress": email_address,
+                "autoReplyEnabled": False,
+            },
+        },
+        "tools": {
+            "restrict_to_workspace": False,
+            "exec": {
+                "enable": True,
+                "max_runtime": 30,
+            },
+        },
+    }
+
+
+def load_validated_jarvis_config(**kwargs: Any):
+    """Validate built configuration against nanobot's strict Pydantic schema."""
+    from nanobot.config.schema import Config
+
+    raw = build_jarvis_config_dict(**kwargs)
+    return Config.model_validate(raw)
+
+
+def write_jarvis_config(output_path: str | Path, **kwargs: Any) -> Path:
+    import json
+
+    cfg_dict = build_jarvis_config_dict(**kwargs)
+    path = Path(output_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(cfg_dict, indent=2), encoding="utf-8")
+    return path
