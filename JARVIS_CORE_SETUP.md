@@ -32,6 +32,17 @@ cd /Users/aadityaagarwal/Downloads/genesis/core
 # Start the ESP32 Voice WebSocket Bridge (ws://0.0.0.0:8766)
 .venv/bin/python scripts/run_jarvis_core.py --port 8766 --workspace ./workspace
 
+# Inspect SQLite receipt stats, pending Tier-2 tickets, or gate audit log
+.venv/bin/python scripts/run_jarvis_core.py --workspace ./workspace --stats
+.venv/bin/python scripts/run_jarvis_core.py --workspace ./workspace --pending
+.venv/bin/python scripts/run_jarvis_core.py --workspace ./workspace --show-audit
+
+# Export deduplicated failed execution traces as DPO pairs or QLoRA conversations
+.venv/bin/python scripts/export_failure_traces.py --db ./workspace/jarvis_state.db --out ./workspace/dpo_traces.jsonl --format dpo_pairs
+
+# Run live AgentLoop + ESP32 WebSocket + macOS probe smoke harness
+.venv/bin/python scripts/verify_jarvis_brain.py
+
 # Start gateway / WebUI with your config
 .venv/bin/nanobot gateway --config ./config.jarvis.local.json
 ```
