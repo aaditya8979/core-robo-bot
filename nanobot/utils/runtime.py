@@ -113,17 +113,23 @@ def lower_reasoning_effort(effort: str | None) -> str | None:
     return "low"
 
 
+_LOOP_GUARD_TOOLS = frozenset({"exec", "desktop_control", "meeting_worker", "permission_confirm"})
+
+
 def repeated_command_notice(
     messages: list[dict[str, Any]], events: list[dict[str, str]],
 ) -> str | None:
     steps = 3
-    if len(events) < steps or len(messages) < 2 * steps or messages[-1].get("name") != "exec":
+    if len(events) < steps or len(messages) < 2 * steps:
+        return None
+    tail_tool = messages[-1].get("name")
+    if tail_tool not in _LOOP_GUARD_TOOLS:
         return None
 
     previous = None
     for i in range(-steps, 0):
         request, result = messages[2 * i], messages[2 * i + 1]
-        if events[i]["status"] != "ok" or result.get("name") != "exec":
+        if events[i]["status"] != "ok" or result.get("name") != tail_tool:
             return None
         if request.get("content") or request.get("reasoning_content") or request.get("thinking_blocks"):
             return None
