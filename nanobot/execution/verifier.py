@@ -99,7 +99,9 @@ class PostConditionVerifier:
                 """
             )
 
-    def verify_app_running(self, app_name: str, *, t0: float | None = None) -> VerifiedReceipt:
+    def verify_app_running(
+        self, app_name: str, *, action: str = "open_app", t0: float | None = None
+    ) -> VerifiedReceipt:
         start = t0 if t0 is not None else time.perf_counter()
         key = app_name.strip().lower()
         candidates = _APP_PROCESS_ALIASES.get(key, (app_name.strip(),))
@@ -112,7 +114,7 @@ class PostConditionVerifier:
                     return VerifiedReceipt(
                         ok=True,
                         tool_name="desktop_control",
-                        action="open_app",
+                        action=action,
                         verified_by="darwin_pgrep",
                         evidence=f"Active process '{cand}' found",
                         pid=first_pid,
@@ -128,7 +130,7 @@ class PostConditionVerifier:
                     return VerifiedReceipt(
                         ok=True,
                         tool_name="desktop_control",
-                        action="open_app",
+                        action=action,
                         verified_by="darwin_frontmost",
                         evidence=f"Frontmost window is '{out}'",
                         latency_ms=round((time.perf_counter() - start) * 1000.0, 2),
@@ -139,7 +141,7 @@ class PostConditionVerifier:
                 return VerifiedReceipt(
                     ok=True,
                     tool_name="desktop_control",
-                    action="open_app",
+                    action=action,
                     verified_by="windows_tasklist",
                     evidence=f"Matched running task for '{app_name}'",
                     latency_ms=round((time.perf_counter() - start) * 1000.0, 2),
@@ -152,7 +154,7 @@ class PostConditionVerifier:
                     return VerifiedReceipt(
                         ok=True,
                         tool_name="desktop_control",
-                        action="open_app",
+                        action=action,
                         verified_by="linux_pgrep",
                         evidence=f"Matched process '{cand}'",
                         pid=first_pid,
@@ -162,7 +164,7 @@ class PostConditionVerifier:
         return VerifiedReceipt(
             ok=False,
             tool_name="desktop_control",
-            action="open_app",
+            action=action,
             verified_by="process_probe_failed",
             evidence=f"No running process found matching {list(candidates)}",
             latency_ms=round((time.perf_counter() - start) * 1000.0, 2),
