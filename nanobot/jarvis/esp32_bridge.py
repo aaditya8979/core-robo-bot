@@ -1,0 +1,248 @@
+"""WebSocket voice gateway bridging physical ESP32-S3 hardware and phone voice clients into nanobot."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import shutil
+import subprocess
+import tempfile
+import wave
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+import websockets
+from loguru import logger
+from websockets.asyncio.server import Server, ServerConnection, serve
+
+from nanobot.bus.events import InboundMessage
+from nanobot.bus.queue import MessageBus
+from nanobot.jarvis.fast_router import match_fast_path
+from nanobot.security.permission_gate import PermissionGate
+
+TranscriptionsFn = Callable[[Path], Awaitable[str]]
+SynthesizerFn = Callable[[str], Awaitable[bytes | None]]
+
+
+@dataclass
+class ESP32BridgeConfig:
+    host: str = "0.0.0.0"
+    port: int = 8766
+    sample_rate: int = 16000
+    channels: int = 1
+    sample_width: int = 2
+    max_buffer_bytes: int = 16000 * 2 * 25  # 25s max audio buffer per utterance
+
+
+def pcm16_to_wav_bytes(pcm_bytes: bytes, *, sample_rate: int = 16000, channels: int = 1, sample_width: int = 2) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(sample_width)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_bytes)
+    return buf.getvalue()
+
+
+async def default_local_tts(text: str) -> bytes | None:
+    """Synthesize lightweight 16kHz mono PCM WAV reply via macOS say + ffmpeg when available."""
+    say_bin = shutil.which("say") or "/usr/bin/say"
+    ffmpeg_bin = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+    if not (Path(say_bin).exists() and Path(ffmpeg_bin).exists()):
+        return None
+
+    clean = (text or "").strip()[:500]
+    if not clean:
+        return None
+
+    def _synth() -> bytes | None:
+        with tempfile.TemporaryDirectory(prefix="jarvis_esp32_tts_") as td:
+            root = Path(td)
+            aiff = root / "reply.aiff"
+            wav = root / "reply.wav"
+            subprocess.run([say_bin, "-v", "Aman", "-r", "178", "-o", str(aiff), clean], capture_output=True, check=False, timeout=20)
+            if not aiff.exists():
+                return None
+            subprocess.run(
+                [ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error", "-i", str(aiff), "-ar", "16000", "-ac", "1", "-f", "wav", str(wav)],
+                capture_output=True,
+                check=False,
+                timeout=20,
+            )
+            return wav.read_bytes() if wav.exists() else None
+
+    return await asyncio.to_thread(_synth)
+
+
+class ESP32VoiceBridge:
+    """Unified WebSocket bridge supporting JSON voice control frames and raw 16kHz PCM audio."""
+
+    def __init__(
+        self,
+        bus: MessageBus,
+        *,
+        permission_gate: PermissionGate | None = None,
+        transcribe_fn: TranscriptionsFn | None = None,
+        tts_fn: SynthesizerFn | None = None,
+        config: ESP32BridgeConfig | None = None,
+    ) -> None:
+        self.bus = bus
+        self.permission_gate = permission_gate
+        self.transcribe_fn = transcribe_fn
+        self.tts_fn = tts_fn or default_local_tts
+        self.config = config or ESP32BridgeConfig()
+        self._buffers: dict[str, bytearray] = defaultdict(bytearray)
+        self._devices: dict[str, ServerConnection] = {}
+        self._server: Server | None = None
+
+    async def start(self) -> None:
+        if self._server is not None:
+            return
+        self._server = await serve(self._handle_client, self.config.host, self.config.port)
+        logger.info("ESP32 Voice Bridge listening on ws://{}:{}", self.config.host, self.config.port)
+
+    async def stop(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+            self._server = None
+        self._devices.clear()
+        self._buffers.clear()
+
+    async def send_reply(self, device_id: str, text: str, *, ticket_id: str | None = None) -> bool:
+        ws = self._devices.get(device_id)
+        if ws is None:
+            return False
+        payload: dict[str, Any] = {"type": "tts", "state": "sentence_start", "text": text}
+        if ticket_id:
+            payload["ticket_id"] = ticket_id
+        await ws.send(json.dumps(payload, ensure_ascii=False))
+        wav_bytes = await self.tts_fn(text)
+        if wav_bytes:
+            # Strip 44-byte WAV header for raw PCM DAC playback on lightweight ESP32 clients
+            raw_pcm = wav_bytes[44:] if wav_bytes[:4] == b"RIFF" and len(wav_bytes) > 44 else wav_bytes
+            await ws.send(raw_pcm)
+        return True
+
+    async def _handle_client(self, ws: ServerConnection) -> None:
+        device_id = f"esp32_{id(ws)}"
+        self._devices[device_id] = ws
+        try:
+            async for raw in ws:
+                if isinstance(raw, (bytes, bytearray)):
+                    buf = self._buffers[device_id]
+                    if len(buf) + len(raw) <= self.config.max_buffer_bytes:
+                        buf.extend(raw)
+                    continue
+
+                if not isinstance(raw, str):
+                    continue
+                reply = await self.handle_text_frame(device_id, raw)
+                if reply is not None:
+                    await ws.send(json.dumps(reply, ensure_ascii=False))
+        except websockets.ConnectionClosed:
+            pass
+        finally:
+            self._devices.pop(device_id, None)
+            self._buffers.pop(device_id, None)
+
+    async def handle_text_frame(self, device_id: str, raw_text: str) -> dict[str, Any] | None:
+        text = raw_text.strip()
+        if not text or text == "ping":
+            return {"type": "pong"}
+
+        try:
+            msg = json.loads(text)
+        except json.JSONDecodeError:
+            # Plain text fallback (e.g., phone web client testing raw utterances)
+            await self._publish_transcript(device_id, text)
+            return {"type": "accepted", "text": text}
+
+        if not isinstance(msg, dict):
+            return {"type": "error", "error": "JSON payload must be an object"}
+
+        msg_type = str(msg.get("type") or "").lower()
+        if msg_type == "hello":
+            declared_id = str(msg.get("device_id") or device_id)
+            if declared_id != device_id and device_id in self._devices:
+                self._devices[declared_id] = self._devices.pop(device_id)
+            return {
+                "type": "hello",
+                "transport": "websocket",
+                "session_id": declared_id,
+                "audio_params": {
+                    "format": "pcm",
+                    "sample_rate": self.config.sample_rate,
+                    "channels": self.config.channels,
+                    "frame_duration": 60,
+                },
+            }
+
+        if msg_type == "listen":
+            state = str(msg.get("state") or "").lower()
+            if state == "start":
+                self._buffers[device_id].clear()
+                return {"type": "listen_ack", "state": "recording"}
+            if state == "stop":
+                transcript = await self._flush_audio_buffer(device_id)
+                return {"type": "stt", "text": transcript}
+
+        if msg_type == "text_command":
+            cmd_text = str(msg.get("text") or "").strip()
+            if cmd_text:
+                fast = await self._publish_transcript(device_id, cmd_text)
+                return {"type": "accepted", "text": cmd_text, "fast_path": fast}
+
+        if msg_type == "confirm_ticket" and self.permission_gate is not None:
+            ticket_id = str(msg.get("ticket_id") or "").strip()
+            approved = bool(msg.get("approved", True))
+            resolved = self.permission_gate.resolve_ticket(
+                ticket_id,
+                verifier_source="esp32_button",
+                approved=approved,
+            )
+            return {"type": "confirm_ack", "ticket_id": ticket_id, "resolved": resolved, "approved": approved}
+
+        return {"type": "ignored", "received_type": msg_type}
+
+    async def _flush_audio_buffer(self, device_id: str) -> str:
+        pcm = bytes(self._buffers.pop(device_id, b""))
+        if not pcm or self.transcribe_fn is None:
+            return ""
+        wav_bytes = pcm16_to_wav_bytes(
+            pcm,
+            sample_rate=self.config.sample_rate,
+            channels=self.config.channels,
+            sample_width=self.config.sample_width,
+        )
+        with tempfile.TemporaryDirectory(prefix="jarvis_esp32_stt_") as td:
+            wav_path = Path(td) / "utterance.wav"
+            wav_path.write_bytes(wav_bytes)
+            transcript = (await self.transcribe_fn(wav_path)).strip()
+        if transcript:
+            await self._publish_transcript(device_id, transcript)
+        return transcript
+
+    async def _publish_transcript(self, device_id: str, transcript: str) -> str | None:
+        fast = match_fast_path(transcript)
+        meta: dict[str, Any] = {
+            "voice_device_id": device_id,
+            "is_voice_command": True,
+        }
+        if fast is not None:
+            meta["fast_path"] = {"tool": fast.tool_name, "args": fast.args, "rule": fast.matched_rule}
+
+        await self.bus.publish_inbound(
+            InboundMessage(
+                channel="websocket",
+                sender_id=device_id,
+                chat_id=f"esp32:{device_id}",
+                content=transcript,
+                metadata=meta,
+                input_role="user",
+            )
+        )
+        return fast.matched_rule if fast is not None else None
