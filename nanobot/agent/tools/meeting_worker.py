@@ -9,7 +9,7 @@ from typing import Any
 
 from nanobot.agent.tools.base import Tool, ToolResult
 from nanobot.agent.tools.context import RequestContext, ToolContext
-from nanobot.jarvis.meeting_worker import MeetingWorkerQueue
+from nanobot.jarvis.meeting_worker import MeetingWorkerQueue, validate_meeting_url
 from nanobot.security.permission_gate import GateStatus, PermissionGate
 
 
@@ -89,6 +89,9 @@ class MeetingWorkerTool(Tool):
             return json.dumps(job, ensure_ascii=False)
 
         meet_url = str(kwargs.get("meet_url") or "").strip()
+        url_err = validate_meeting_url(meet_url)
+        if url_err:
+            return ToolResult.error(url_err, error_code="INVALID_MEETING_URL")
         scheduled_time = str(kwargs.get("scheduled_time") or "now").strip()
         deliver_to = str(kwargs.get("deliver_to") or "phone").strip()
         ticket_id = kwargs.get("ticket_id")
