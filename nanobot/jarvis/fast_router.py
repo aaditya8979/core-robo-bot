@@ -46,6 +46,9 @@ _FILLER_PREFIX = re.compile(r"^(?:(?:jarvis|hey\s+jarvis|please|pls|zara|bhai|ya
 _FILLER_SUFFIX = re.compile(r"(?:\s+(?:please|pls|na|yaar|bhai))+[!?.]*$|[!?.]+$", re.IGNORECASE)
 
 
+_URL_OPEN_RE = re.compile(rf"^(?:{_OPEN_VERBS})\s+(https?://\S+)$", re.IGNORECASE)
+
+
 def _normalize_fast_query(user_text: str) -> str:
     cleaned = (user_text or "").strip()
     cleaned = _FILLER_PREFIX.sub("", cleaned).strip()
@@ -56,10 +59,23 @@ def _normalize_fast_query(user_text: str) -> str:
 def match_fast_path(user_text: str) -> FastPathCommand | None:
     """Catch obvious single-step Category 1 commands in <10ms without waking the LLM."""
     text = _normalize_fast_query(user_text)
-    if not text or len(text) > 80:
+    if not text or len(text) > 120:
         return None
     # Any multi-step conjunction routes straight to LLM / Category 2 planner
     if _MULTI_STEP_HINTS.search(text):
+        return None
+
+    url_match = _URL_OPEN_RE.match(text)
+    if url_match:
+        target_url = url_match.group(1).rstrip(".,)")
+        return FastPathCommand(
+            tool_name="desktop_control",
+            args={"action": "open_url", "target": target_url},
+            category="cat1",
+            matched_rule="open_url",
+        )
+
+    if len(text) > 80:
         return None
 
     low = text.lower()
