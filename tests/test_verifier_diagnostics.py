@@ -56,3 +56,15 @@ def test_verify_url_syntax_and_process_aliases(tmp_path: Path) -> None:
     assert "VLC" in _APP_PROCESS_ALIASES["vlc"]
 
 
+def test_prune_old_receipts_keeps_latest(tmp_path: Path) -> None:
+    verifier = PostConditionVerifier(tmp_path / "jarvis.db")
+    for idx in range(5):
+        verifier.record_receipt(
+            verifier.verify_command_receipt(tool_name="desktop_control", action="mute", return_code=0, stdout_text=f"ok-{idx}")
+        )
+    deleted = verifier.prune_old_receipts(keep_latest=2)
+    assert deleted == 3
+    assert len(verifier.list_recent(limit=10)) == 2
+
+
+
