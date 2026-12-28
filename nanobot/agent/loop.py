@@ -1383,6 +1383,9 @@ class AgentLoop:
             if await self._run_turn_stage(ctx, "command", self._dispatch_command):
                 self._log_turn_completion(ctx, outcome="command")
                 return ctx.outbound
+            if await self._run_turn_stage(ctx, "fast_path", self._dispatch_fast_path):
+                self._log_turn_completion(ctx, outcome="fast_path")
+                return ctx.outbound
             scope = await self._resolve_workspace_scope(
                 channel=ctx.delivery.route.channel,
                 message_metadata=ctx.msg.metadata,
@@ -1583,6 +1586,57 @@ class AgentLoop:
                     )
             return True
         return command_matched
+
+    async def _dispatch_fast_path(self, ctx: TurnContext) -> bool:
+        """Execute deterministic Category 1 desktop commands without waking any LLM."""
+        settings = self.settings_store.current
+        if (
+            not getattr(settings, "fast_path_desktop", False)
+            or ctx.kind is not TurnKind.USER
+            or ctx.msg.channel == "system"
+            or ctx.msg.metadata.get(BACKGROUND_CHECK_META)
+        ):
+            return False
+
+        from nanobot.jarvis.desktop_profile import DesktopProfile
+        from nanobot.jarvis.fast_router import match_fast_path
+
+        scope = await self._resolve_workspace_scope(
+            channel=ctx.delivery.route.channel,
+            message_metadata=ctx.msg.metadata,
+            session=ctx.session,
+        )
+        profile = DesktopProfile.load(scope.project_path)
+        fast = match_fast_path(ctx.msg.content, profile=profile)
+        if fast is None or fast.tool_name != "desktop_control":
+            return False
+
+        tools = self._session_tools(ctx.tools, ctx.session)
+        if not tools.has(fast.tool_name):
+            return False
+
+        req = RequestContext(
+            channel=ctx.delivery.route.channel,
+            chat_id=ctx.delivery.route.chat_id,
+            sender_id=ctx.msg.sender_id,
+            original_user_text=ctx.msg.content,
+            workspace=scope.project_path,
+        )
+        with request_context(req):
+            raw_result = await tools.execute(fast.tool_name, fast.args)
+        reply_text = str(raw_result)
+        ctx.final_content = reply_text
+        ctx.outbound = OutboundMessage(
+            channel=ctx.delivery.route.channel,
+            chat_id=ctx.delivery.route.chat_id,
+            content=reply_text,
+        )
+        if ctx.commit_session and not ctx.ephemeral:
+            ctx.input_persisted_early = await self._persist_user_message_early(ctx.msg, ctx.session)
+            ctx.session.add_message("assistant", reply_text)
+            turn_persistence.clear_pending_user_turn(ctx.session)
+            await self.sessions.state.prepare_input(ctx.session)
+        return True
 
     async def _build_turn(self, ctx: TurnContext, *, scope: WorkspaceScope) -> None:
         session = ctx.session
@@ -1938,14 +1992,25 @@ class AgentLoop:
             and not (request_metadata.get(SUBAGENT_RUN_META) or request_metadata.get(BACKGROUND_CHECK_META))
             and not (active_session_key is not None and is_internal_session(active_session_key))
         )
+        effective_tools = tool_view(
+            self._session_tools(tools, session),
+            disabled=frozenset() if foreground else frozenset({"clock"}),
+        )
+        settings = self.settings_store.current
+        if getattr(settings, "top_k_tool_filtering", False) and transcript_input.current_message:
+            from nanobot.jarvis.fast_router import select_top_k_tool_names
+
+            top_names = select_top_k_tool_names(
+                transcript_input.current_message,
+                max_tools=getattr(settings, "top_k_max_tools", 8),
+            )
+            effective_tools = effective_tools.with_schema_whitelist(frozenset(top_names))
+
         run_ctx = _RunnerExecutionContext(
-            settings=self.settings_store.current,
+            settings=settings,
             request_ctx=request_ctx,
             effective_scope=effective_scope,
-            effective_tools=tool_view(
-                self._session_tools(tools, session),
-                disabled=frozenset() if foreground else frozenset({"clock"}),
-            ),
+            effective_tools=effective_tools,
             include_memory=session is None or session.policy.persist,
             retain_session_state=self._should_retain_session_state(
                 session, ephemeral=ephemeral, commit_session=commit_session,

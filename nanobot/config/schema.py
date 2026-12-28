@@ -215,6 +215,9 @@ class AgentDefaults(Base):
     temperature: float = 0.1
     fallback_models: list[FallbackCandidate] = Field(default_factory=list)
     max_tool_iterations: int = 200
+    fast_path_desktop: bool = False
+    top_k_tool_filtering: bool = False
+    top_k_max_tools: int = Field(default=8, ge=4, le=20)
     max_concurrent_subagents: int = Field(default=4, ge=1)
     max_tool_result_chars: int = 16_000
     langfuse_enabled: bool = True

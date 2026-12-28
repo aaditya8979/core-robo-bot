@@ -36,8 +36,11 @@ def build_jarvis_config_dict(
                 "context_window_tokens": 32768,
                 "max_tokens": 2048,
                 "temperature": 0.1,
-                "max_tool_iterations": 10,
+                "max_tool_iterations": 12,
                 "max_tool_result_chars": 4000,
+                "fast_path_desktop": True,
+                "top_k_tool_filtering": True,
+                "top_k_max_tools": 8,
                 "fallback_models": [
                     {
                         "provider": "ollama",
