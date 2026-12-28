@@ -225,7 +225,7 @@ class PermissionGate:
         # TIER_2 requires an explicit external approval ticket resolved by non-LLM input
         now = time.time()
         if ticket_id:
-            approved = self._consume_approved_ticket(ticket_id, tool_name, now)
+            approved = self._consume_approved_ticket(ticket_id, tool_name, now, args=args)
             if approved:
                 self._audit(tool_name, tier, GateStatus.ALLOWED, "Confirmed via external ticket", channel, chat_id, ticket_id)
                 return GateDecision(
@@ -332,8 +332,16 @@ class PermissionGate:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def _consume_approved_ticket(self, ticket_id: str, tool_name: str, now: float) -> bool:
+    def _consume_approved_ticket(
+        self,
+        ticket_id: str,
+        tool_name: str,
+        now: float,
+        *,
+        args: dict[str, Any] | None = None,
+    ) -> bool:
         clean_id = ticket_id.strip().upper()
+        expected_args = json.dumps(args or {}, ensure_ascii=False, sort_keys=True)
         with self._connect() as conn:
             cur = conn.execute(
                 """
@@ -341,10 +349,11 @@ class PermissionGate:
                 SET status = 'consumed'
                 WHERE ticket_id = ?
                   AND tool_name = ?
+                  AND args_json = ?
                   AND status = 'approved'
                   AND expires_at >= ?
                 """,
-                (clean_id, tool_name, now),
+                (clean_id, tool_name, expected_args, now),
             )
             return cur.rowcount > 0
 
