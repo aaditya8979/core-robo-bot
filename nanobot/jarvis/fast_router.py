@@ -26,6 +26,14 @@ _APP_PATTERNS: tuple[tuple[re.Pattern[str], str, str], ...] = (
     (re.compile(rf"\b{_OPEN_VERBS}\s+spotify\b|\bspotify\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Spotify"),
     (re.compile(rf"\b{_OPEN_VERBS}\s+notes\b|\bnotes\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Notes"),
     (re.compile(rf"\b{_OPEN_VERBS}\s+(?:vscode|vs\s*code)\b", re.IGNORECASE), "open_app", "Visual Studio Code"),
+    (re.compile(rf"\b{_OPEN_VERBS}\s+slack\b|\bslack\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Slack"),
+    (re.compile(rf"\b{_OPEN_VERBS}\s+zoom\b|\bzoom\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Zoom"),
+    (re.compile(rf"\b{_OPEN_VERBS}\s+notion\b|\bnotion\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Notion"),
+    (re.compile(rf"\b{_OPEN_VERBS}\s+obsidian\b|\bobsidian\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Obsidian"),
+    (re.compile(rf"\b{_OPEN_VERBS}\s+finder\b|\bfinder\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Finder"),
+    (re.compile(rf"\b{_OPEN_VERBS}\s+terminal\b|\bterminal\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Terminal"),
+    (re.compile(rf"\b{_OPEN_VERBS}\s+calendar\b|\bcalendar\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Calendar"),
+    (re.compile(rf"\b{_OPEN_VERBS}\s+calculator\b|\bcalculator\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Calculator"),
 )
 
 _MULTI_STEP_HINTS = re.compile(
