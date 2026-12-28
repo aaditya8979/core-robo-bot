@@ -42,9 +42,20 @@ _MULTI_STEP_HINTS = re.compile(
 )
 
 
+_FILLER_PREFIX = re.compile(r"^(?:(?:jarvis|hey\s+jarvis|please|pls|zara|bhai|yaar)[,\s]+)+", re.IGNORECASE)
+_FILLER_SUFFIX = re.compile(r"(?:\s+(?:please|pls|na|yaar|bhai))+[!?.]*$|[!?.]+$", re.IGNORECASE)
+
+
+def _normalize_fast_query(user_text: str) -> str:
+    cleaned = (user_text or "").strip()
+    cleaned = _FILLER_PREFIX.sub("", cleaned).strip()
+    cleaned = _FILLER_SUFFIX.sub("", cleaned).strip()
+    return cleaned
+
+
 def match_fast_path(user_text: str) -> FastPathCommand | None:
     """Catch obvious single-step Category 1 commands in <10ms without waking the LLM."""
-    text = (user_text or "").strip()
+    text = _normalize_fast_query(user_text)
     if not text or len(text) > 80:
         return None
     # Any multi-step conjunction routes straight to LLM / Category 2 planner
