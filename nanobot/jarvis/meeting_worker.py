@@ -160,6 +160,15 @@ class MeetingWorkerQueue:
             )
             return cur.rowcount > 0
 
+    def list_active_jobs(self, limit: int = 20) -> list[dict[str, Any]]:
+        """List scheduled or currently running meeting worker jobs."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM meeting_jobs WHERE status IN ('scheduled', 'running') ORDER BY created_at DESC LIMIT ?",
+                (max(1, limit),),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def stats(self) -> dict[str, int]:
         """Return counts of meeting jobs grouped by status."""
         with self._connect() as conn:
