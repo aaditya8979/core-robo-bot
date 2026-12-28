@@ -159,3 +159,13 @@ class MeetingWorkerQueue:
                 (reason, job_id.strip()),
             )
             return cur.rowcount > 0
+
+    def stats(self) -> dict[str, int]:
+        """Return counts of meeting jobs grouped by status."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM meeting_jobs GROUP BY status"
+            ).fetchall()
+        counts = {str(r["status"]): int(r["cnt"]) for r in rows}
+        counts["total"] = sum(counts.values())
+        return counts
