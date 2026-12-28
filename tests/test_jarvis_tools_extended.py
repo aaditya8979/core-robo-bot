@@ -88,3 +88,22 @@ def test_permission_confirm_and_meeting_worker_extended_actions(tmp_path: Path) 
     assert queue.list_active_jobs() == []
 
 
+def test_desktop_empty_target_and_meeting_complete_job(tmp_path: Path) -> None:
+    db = tmp_path / "jarvis_state.db"
+    desktop = DesktopControlTool(workspace=tmp_path)
+    missing = asyncio.run(desktop.execute(action="focus_window", target=""))
+    assert missing.is_error and missing.error_code == "MISSING_TARGET"
+
+    queue = MeetingWorkerQueue(db)
+    job = queue.schedule_job(meet_url="https://meet.google.com/xyz-1234-abc")
+    meet_tool = MeetingWorkerTool(queue=queue)
+    active = json.loads(asyncio.run(meet_tool.execute(action="list", active_only=True)))
+    assert len(active["jobs"]) == 1
+
+    assert queue.complete_job(job.job_id, summary="Discussed release plan") is True
+    stored = queue.get_job(job.job_id)
+    assert stored is not None and stored["status"] == "completed"
+    assert stored["summary"] == "Discussed release plan"
+
+
+
