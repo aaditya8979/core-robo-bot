@@ -272,3 +272,62 @@ class PostConditionVerifier:
         """Return the latest recorded execution receipt, if any."""
         recent = self.list_recent(limit=1)
         return recent[0] if recent else None
+
+    def summary_stats(self) -> dict[str, Any]:
+        """Compute execution pass/fail counts, average latency, and top error codes."""
+        with self._connect() as conn:
+            agg = conn.execute(
+                """
+                SELECT COUNT(*) AS total,
+                       COALESCE(SUM(CASE WHEN ok = 1 THEN 1 ELSE 0 END), 0) AS passed,
+                       COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END), 0) AS failed,
+                       COALESCE(AVG(latency_ms), 0.0) AS avg_latency_ms
+                FROM execution_receipts
+                """
+            ).fetchone()
+            err_rows = conn.execute(
+                """
+                SELECT error_code, COUNT(*) AS cnt
+                FROM execution_receipts
+                WHERE ok = 0 AND error_code IS NOT NULL
+                GROUP BY error_code
+                ORDER BY cnt DESC
+                LIMIT 5
+                """
+            ).fetchall()
+        return {
+            "total": int(agg["total"]),
+            "passed": int(agg["passed"]),
+            "failed": int(agg["failed"]),
+            "avg_latency_ms": round(float(agg["avg_latency_ms"]), 2),
+            "top_errors": {str(r["error_code"]): int(r["cnt"]) for r in err_rows},
+        }
+
+    def probe_frontmost_app(self, *, t0: float | None = None) -> VerifiedReceipt:
+        """Read-only probe returning the active foreground application name."""
+        start = t0 if t0 is not None else time.perf_counter()
+        if self._system == "Darwin" and shutil.which("osascript"):
+            rc, out = self._run_probe([
+                "osascript",
+                "-e",
+                'tell application "System Events" to get name of first application process whose frontmost is true',
+            ])
+            if rc == 0 and out:
+                return VerifiedReceipt(
+                    ok=True,
+                    tool_name="desktop_control",
+                    action="get_frontmost_app",
+                    verified_by="darwin_frontmost",
+                    evidence=out,
+                    latency_ms=round((time.perf_counter() - start) * 1000.0, 2),
+                )
+        return VerifiedReceipt(
+            ok=False,
+            tool_name="desktop_control",
+            action="get_frontmost_app",
+            verified_by="frontmost_probe_unavailable",
+            evidence=f"Frontmost probe unsupported or failed on {self._system}",
+            latency_ms=round((time.perf_counter() - start) * 1000.0, 2),
+            error_code="PROBE_UNAVAILABLE",
+            error_message=f"Could not read frontmost window on {self._system}.",
+        )
