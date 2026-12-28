@@ -288,6 +288,32 @@ class PermissionGate:
             )
             return cur.rowcount > 0
 
+    def get_ticket(self, ticket_id: str) -> dict[str, Any] | None:
+        """Inspect a confirmation ticket record by ID."""
+        clean_id = ticket_id.strip().upper()
+        if not clean_id:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM pending_confirmations WHERE ticket_id = ?",
+                (clean_id,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def purge_expired_tickets(self, *, now: float | None = None) -> int:
+        """Mark expired still-pending tickets as 'expired' and return count."""
+        cutoff = time.time() if now is None else now
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE pending_confirmations
+                SET status = 'expired'
+                WHERE status = 'pending' AND expires_at < ?
+                """,
+                (cutoff,),
+            )
+            return cur.rowcount
+
     def list_pending(self) -> list[dict[str, Any]]:
         now = time.time()
         with self._connect() as conn:
