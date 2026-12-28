@@ -67,6 +67,7 @@ def main() -> None:
     parser.add_argument("--init-config", help="Write starter config JSON to target path and exit")
     parser.add_argument("--stats", action="store_true", help="Print SQLite receipt, gate, and worker stats and exit")
     parser.add_argument("--pending", action="store_true", help="Print active pending Tier-2 tickets and exit")
+    parser.add_argument("--show-audit", action="store_true", help="Print recent PermissionGate audit decisions and exit")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--workspace", default="./workspace")
@@ -83,6 +84,9 @@ def main() -> None:
         return
     if args.pending:
         print(json.dumps(PermissionGate(ws / "jarvis_state.db").list_pending(), indent=2))
+        return
+    if args.show_audit:
+        print(json.dumps(PermissionGate(ws / "jarvis_state.db").list_audit(limit=25), indent=2))
         return
 
     try:
