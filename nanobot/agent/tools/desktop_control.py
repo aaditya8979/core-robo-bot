@@ -106,6 +106,8 @@ class DesktopControlTool(Tool):
                         "open_app",
                         "open_url",
                         "focus_window",
+                        "check_app_running",
+                        "get_frontmost_app",
                         "type_text",
                         "volume_up",
                         "volume_down",
@@ -167,6 +169,12 @@ class DesktopControlTool(Tool):
         return receipt.to_json()
 
     def _execute_and_verify(self, action: str, target: str, press_enter: bool) -> VerifiedReceipt:
+        if action == "get_frontmost_app":
+            return self.verifier.probe_frontmost_app()
+
+        if action == "check_app_running":
+            return self.verifier.verify_app_running(target, action="check_app_running")
+
         if action in ("open_app", "focus_window"):
             key = target.lower()
             if key in _APP_URL_MAP:
