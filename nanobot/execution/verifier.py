@@ -25,8 +25,12 @@ class VerifiedReceipt:
     error_code: str | None = None
     error_message: str | None = None
 
-    def to_json(self) -> str:
-        return json.dumps(asdict(self), ensure_ascii=False)
+    def to_json(self, *, max_evidence_chars: int = 240) -> str:
+        payload = asdict(self)
+        ev = str(payload.get("evidence") or "")
+        if len(ev) > max_evidence_chars:
+            payload["evidence"] = ev[: max(0, max_evidence_chars - 3)] + "..."
+        return json.dumps(payload, ensure_ascii=False)
 
 
 _APP_PROCESS_ALIASES: dict[str, tuple[str, ...]] = {
