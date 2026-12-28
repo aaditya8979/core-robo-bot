@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 
 class RiskTier(str, Enum):
@@ -42,12 +42,21 @@ ALLOWED_APPS: frozenset[str] = frozenset({
     "camera",
     "chrome",
     "google chrome",
+    "edge",
+    "microsoft edge",
+    "browser",
     "safari",
     "finder",
+    "explorer",
+    "files",
     "terminal",
+    "powershell",
+    "cmd",
     "notes",
+    "notepad",
     "spotify",
     "visual studio code",
+    "vscode",
     "code",
     "calculator",
     "calendar",
@@ -56,12 +65,14 @@ ALLOWED_APPS: frozenset[str] = frozenset({
     "discord",
     "zoom",
     "microsoft teams",
+    "teams",
     "notion",
     "obsidian",
     "postman",
     "iterm",
     "warp",
     "vlc",
+    "settings",
 })
 
 ALLOWED_SYSTEM_ACTIONS: frozenset[str] = frozenset({
@@ -89,6 +100,12 @@ BLOCKED_SHELL_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bchmod\s+-R\s+777\s+/"),
     re.compile(r"\bchown\s+-R\s+"),
     re.compile(r">\s*/dev/(?:sd[a-z]|disk[0-9]|nvme[0-9])"),
+    re.compile(r"\bformat\s+[a-zA-Z]:"),
+    re.compile(r"\bdel\s+/[fqs].*[a-zA-Z]:\\", re.IGNORECASE),
+    re.compile(r"\b(?:rd|rmdir)\s+/s\s+/q\s+[a-zA-Z]:\\", re.IGNORECASE),
+    re.compile(r"\breg\s+delete\s+hklm", re.IGNORECASE),
+    re.compile(r"\bbcdedit\b", re.IGNORECASE),
+    re.compile(r"powershell(?:\.exe)?\s+.*(?:-e|-enc|-encodedcommand)\s+", re.IGNORECASE),
 )
 
 DEFAULT_TOOL_TIERS: dict[str, RiskTier] = {
@@ -160,7 +177,13 @@ class PermissionGate:
                 """
             )
 
-    def classify_tool(self, tool_name: str, args: dict[str, Any] | None = None) -> tuple[RiskTier, str | None]:
+    def classify_tool(
+        self,
+        tool_name: str,
+        args: dict[str, Any] | None = None,
+        *,
+        extra_allowed_apps: Iterable[str] | None = None,
+    ) -> tuple[RiskTier, str | None]:
         params = args or {}
         if tool_name in ("exec", "exec_session", "shell"):
             cmd = str(params.get("command") or "")
@@ -177,7 +200,8 @@ class PermissionGate:
                 return RiskTier.TIER_0_READ, None
             if action == "open_app":
                 app = str(params.get("target") or "").strip().lower()
-                if app not in ALLOWED_APPS:
+                allowed = ALLOWED_APPS | {str(a).strip().lower() for a in (extra_allowed_apps or ()) if str(a).strip()}
+                if app not in allowed:
                     return RiskTier.TIER_3_HARD_DENY, f"App {app!r} is not in ALLOWED_APPS."
             if action == "open_url":
                 url = str(params.get("target") or "").strip().lower()
@@ -208,9 +232,10 @@ class PermissionGate:
         ticket_id: str | None = None,
         from_untrusted_data: bool = False,
         ttl_seconds: float = DEFAULT_TICKET_TTL_SEC,
+        extra_allowed_apps: Iterable[str] | None = None,
     ) -> GateDecision:
         """Evaluate execution policy independently of LLM text generation."""
-        tier, deny_reason = self.classify_tool(tool_name, args)
+        tier, deny_reason = self.classify_tool(tool_name, args, extra_allowed_apps=extra_allowed_apps)
         if tier is RiskTier.TIER_3_HARD_DENY:
             self._audit(tool_name, tier, GateStatus.DENIED, deny_reason or "Denied", channel, chat_id, None)
             return GateDecision(status=GateStatus.DENIED, tier=tier, reason=deny_reason or "Denied")
