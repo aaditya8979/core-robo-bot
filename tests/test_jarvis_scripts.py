@@ -7,7 +7,11 @@ from pathlib import Path
 
 from nanobot.config.schema import Config
 from nanobot.execution.verifier import PostConditionVerifier
-from nanobot.jarvis.dual_llm_config import build_jarvis_config_dict, context_budget_report
+from nanobot.jarvis.dual_llm_config import (
+    build_jarvis_config_dict,
+    context_budget_report,
+    validate_endpoint_url,
+)
 from scripts.export_failure_traces import export_failures_to_jsonl
 
 
@@ -67,5 +71,9 @@ def test_run_jarvis_core_cli_diagnostics_and_example_config(tmp_path: Path) -> N
         check=True,
     )
     assert json.loads(res_audit.stdout) == []
+    assert validate_endpoint_url("https://api.example.com/v1") is True
+    assert validate_endpoint_url("ftp://invalid.host") is False
+    assert validate_endpoint_url("") is False
+
 
 
