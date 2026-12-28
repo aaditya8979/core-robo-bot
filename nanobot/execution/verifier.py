@@ -354,3 +354,18 @@ class PostConditionVerifier:
             error_code="INVALID_URL_SCHEME",
             error_message="Only http:// and https:// URLs with valid hosts are supported.",
         )
+
+    def prune_old_receipts(self, *, keep_latest: int = 1000) -> int:
+        """Trim oldest execution receipts beyond keep_latest to bound SQLite growth."""
+        limit = max(1, keep_latest)
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                DELETE FROM execution_receipts
+                WHERE id NOT IN (
+                    SELECT id FROM execution_receipts ORDER BY ts DESC LIMIT ?
+                )
+                """,
+                (limit,),
+            )
+            return cur.rowcount
