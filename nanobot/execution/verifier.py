@@ -331,3 +331,26 @@ class PostConditionVerifier:
             error_code="PROBE_UNAVAILABLE",
             error_message=f"Could not read frontmost window on {self._system}.",
         )
+
+    def verify_url_syntax(self, url: str) -> VerifiedReceipt:
+        """Validate that an opened URL uses HTTP/HTTPS with a non-empty hostname."""
+        from urllib.parse import urlparse
+
+        parsed = urlparse((url or "").strip())
+        if parsed.scheme in ("http", "https") and parsed.hostname:
+            return VerifiedReceipt(
+                ok=True,
+                tool_name="desktop_control",
+                action="open_url",
+                verified_by="url_syntax_check",
+                evidence=f"{parsed.scheme}://{parsed.hostname}",
+            )
+        return VerifiedReceipt(
+            ok=False,
+            tool_name="desktop_control",
+            action="open_url",
+            verified_by="url_syntax_check",
+            evidence=f"Rejected URL: {url!r}",
+            error_code="INVALID_URL_SCHEME",
+            error_message="Only http:// and https:// URLs with valid hosts are supported.",
+        )
