@@ -46,3 +46,21 @@ cd /Users/aadityaagarwal/Downloads/genesis/core
 # Start gateway / WebUI with your config
 .venv/bin/nanobot gateway --config ./config.jarvis.local.json
 ```
+
+## 3. ESP32 Voice WebSocket Protocol Frames
+
+| Frame `type` | Direction | Behavior |
+| :--- | :--- | :--- |
+| `hello` | Device -> Server | Registers device ID and locks 16 kHz / mono PCM audio stream parameters |
+| `listen` (`start` / `stop` / `cancel`) | Device -> Server | Starts audio capture, flushes PCM buffer to STT + fast-path, or discards buffered audio on `cancel` |
+| `confirm_ticket` | Device -> Server | Resolves a pending `PermissionGate` Tier-2 challenge ticket from hardware button press |
+| `status` / `list_tickets` | Device -> Server | Returns connected device count, buffer size, and currently pending Tier-2 confirmation tickets |
+| `tts` + binary PCM | Server -> Device | Streams spoken response metadata and 16 kHz mono audio back to ESP32 DAC |
+
+## 4. Intent Routing Categories (Hinglish & English)
+
+| Category | Example Utterance | Route |
+| :--- | :--- | :--- |
+| **Cat 1 (`cat1_fast`)** | `"Jarvis please youtube kholo"`, `"awaaz tej karo"`, `"open https://github.com"` | Zero-LLM regex fast-path (`<10ms`) -> `desktop_control` |
+| **Cat 2 (`cat2_multi_step`)** | `"Open Finder, check notes, and draft email reply"` | `AgentLoop` multi-step tool planner + Tier-2 `PermissionGate` |
+| **Cat 3 (`cat3_autonomous_worker`)** | `"Attend my 4pm meet.google.com call and send summary"` | Asynchronous `meeting_worker` queue gated by confirmation ticket |
