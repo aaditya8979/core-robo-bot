@@ -37,6 +37,18 @@ class ESP32BridgeConfig:
     max_buffer_bytes: int = 16000 * 2 * 25  # 25s max audio buffer per utterance
 
 
+def pcm16_duration_ms(
+    pcm_bytes: bytes,
+    *,
+    sample_rate: int = 16000,
+    channels: int = 1,
+    sample_width: int = 2,
+) -> float:
+    """Calculate exact duration in milliseconds for raw PCM audio frames."""
+    bytes_per_sec = max(1, sample_rate * channels * sample_width)
+    return round((len(pcm_bytes) / bytes_per_sec) * 1000.0, 2)
+
+
 def pcm16_to_wav_bytes(pcm_bytes: bytes, *, sample_rate: int = 16000, channels: int = 1, sample_width: int = 2) -> bytes:
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
