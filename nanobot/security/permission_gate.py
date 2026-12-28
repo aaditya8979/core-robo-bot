@@ -52,6 +52,16 @@ ALLOWED_APPS: frozenset[str] = frozenset({
     "calculator",
     "calendar",
     "messages",
+    "slack",
+    "discord",
+    "zoom",
+    "microsoft teams",
+    "notion",
+    "obsidian",
+    "postman",
+    "iterm",
+    "warp",
+    "vlc",
 })
 
 ALLOWED_SYSTEM_ACTIONS: frozenset[str] = frozenset({
