@@ -82,6 +82,11 @@ BLOCKED_SHELL_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bdd\s+if=", re.IGNORECASE),
     re.compile(r"(?:^|\s)/(?:etc|System|Library/Keychains|\.ssh)/"),
     re.compile(r"curl\s+[^|]+\|\s*(?:sh|bash)", re.IGNORECASE),
+    re.compile(r"base64\s+(?:-d|--decode)[^|]*\|\s*(?:sh|bash)", re.IGNORECASE),
+    re.compile(r":\(\)\s*\{\s*:\|\s*:&\s*\};:"),
+    re.compile(r"\bchmod\s+-R\s+777\s+/"),
+    re.compile(r"\bchown\s+-R\s+"),
+    re.compile(r">\s*/dev/(?:sd[a-z]|disk[0-9]|nvme[0-9])"),
 )
 
 DEFAULT_TOOL_TIERS: dict[str, RiskTier] = {
