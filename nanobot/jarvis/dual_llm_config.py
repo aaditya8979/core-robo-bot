@@ -79,6 +79,21 @@ def build_jarvis_config_dict(
     }
 
 
+def context_budget_report(config_dict: dict[str, Any]) -> dict[str, Any]:
+    """Summarize context and token allocation across primary and fallback LLMs."""
+    defaults = config_dict.get("agents", {}).get("defaults", {})
+    fallbacks = defaults.get("fallback_models") or []
+    return {
+        "primary_provider": defaults.get("provider"),
+        "primary_model": defaults.get("model"),
+        "primary_context_tokens": defaults.get("context_window_tokens"),
+        "primary_max_tokens": defaults.get("max_tokens"),
+        "max_tool_result_chars": defaults.get("max_tool_result_chars"),
+        "fallback_count": len(fallbacks),
+        "fallback_models": [fb.get("model") for fb in fallbacks if isinstance(fb, dict)],
+    }
+
+
 def load_validated_jarvis_config(**kwargs: Any):
     """Validate built configuration against nanobot's strict Pydantic schema."""
     from nanobot.config.schema import Config
