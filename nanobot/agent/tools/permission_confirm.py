@@ -44,7 +44,7 @@ class PermissionConfirmTool(Tool):
         return {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["list", "approve", "reject"]},
+                "action": {"type": "string", "enum": ["list", "inspect", "approve", "reject"]},
                 "ticket_id": {"type": "string", "description": "6-char confirmation ticket ID."},
             },
             "required": ["action"],
@@ -55,6 +55,14 @@ class PermissionConfirmTool(Tool):
         if action == "list":
             pending = self.permission_gate.list_pending()
             return json.dumps({"count": len(pending), "pending": pending}, ensure_ascii=False)
+        if action == "inspect":
+            ticket_id = str(kwargs.get("ticket_id") or "").strip()
+            if not ticket_id:
+                return ToolResult.error("ticket_id is required for inspect.", error_code="MISSING_TICKET")
+            ticket = self.permission_gate.get_ticket(ticket_id)
+            if not ticket:
+                return ToolResult.error(f"Ticket {ticket_id!r} not found.", error_code="TICKET_NOT_FOUND")
+            return json.dumps(ticket, ensure_ascii=False)
 
         if self._req_ctx is not None:
             if self._req_ctx.channel == "system" or self._req_ctx.metadata.get(BACKGROUND_CHECK_META):
