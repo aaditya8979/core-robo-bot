@@ -24,7 +24,7 @@ from websockets.asyncio.server import Server, ServerConnection, serve
 from nanobot.bus.events import InboundMessage
 from nanobot.bus.queue import MessageBus
 from nanobot.jarvis.desktop_profile import DesktopProfile
-from nanobot.jarvis.fast_router import match_fast_path
+from nanobot.jarvis.fast_router import classify_intent_category, match_fast_path
 from nanobot.security.permission_gate import PermissionGate
 
 TranscriptionsFn = Callable[[Path], Awaitable[str]]
@@ -304,8 +304,8 @@ class ESP32VoiceBridge:
         if msg_type == "status":
             pending_count = len(self.permission_gate.list_pending()) if self.permission_gate is not None else 0
             return {
+                **self.bridge_health(),
                 "type": "status",
-                "connected_devices": len(self._devices),
                 "buffered_bytes": len(self._buffers.get(device_id, b"")),
                 "pending_tickets": pending_count,
             }
@@ -336,6 +336,15 @@ class ESP32VoiceBridge:
         pcm = bytes(self._buffers.pop(device_id, b""))
         if not pcm or self.transcribe_fn is None:
             return ""
+        pcm = trim_leading_silence(pcm, threshold=1)
+        dur_ms = pcm16_duration_ms(
+            pcm,
+            sample_rate=self.config.sample_rate,
+            channels=self.config.channels,
+            sample_width=self.config.sample_width,
+        )
+        if dur_ms < 80.0:
+            return ""
         wav_bytes = pcm16_to_wav_bytes(
             pcm,
             sample_rate=self.config.sample_rate,
@@ -355,6 +364,7 @@ class ESP32VoiceBridge:
         meta: dict[str, Any] = {
             "voice_device_id": device_id,
             "is_voice_command": True,
+            "intent_category": classify_intent_category(transcript),
         }
         if fast is not None:
             meta["fast_path"] = {"tool": fast.tool_name, "args": fast.args, "rule": fast.matched_rule}

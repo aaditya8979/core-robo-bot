@@ -116,7 +116,13 @@ async def run_smoke() -> None:
         ws = Path(td)
         bus = MessageBus()
         provider = SmokeBrainProvider()
-        settings = AgentDefaults(workspace=str(ws), max_tool_iterations=10)
+        settings = AgentDefaults(
+            workspace=str(ws),
+            max_tool_iterations=10,
+            compact_system_prompt=True,
+            top_k_tool_filtering=True,
+            fast_path_desktop=True,
+        )
         runtime = ModelRuntimeResolver.from_provider(
             provider,
             model=provider.get_default_model(),
@@ -131,7 +137,11 @@ async def run_smoke() -> None:
             tool_registry=ToolRegistry(),
             restrict_to_workspace=False,
         )
-        register_default_tools(loop, tools_config=ToolsConfig(), network_config=NetworkConfig())
+        register_default_tools(
+            loop,
+            tools_config=ToolsConfig(enforce_external_message_gate=True),
+            network_config=NetworkConfig(),
+        )
         gate = PermissionGate(ws / "jarvis_state.db")
 
         async def _fake_stt(wav_path: Path) -> str:

@@ -15,13 +15,10 @@ from typing import Any, Callable
 from nanobot.agent.tools.base import Tool, ToolResult
 from nanobot.agent.tools.context import RequestContext, ToolContext
 from nanobot.execution.verifier import PostConditionVerifier, VerifiedReceipt
-from nanobot.jarvis.desktop_profile import DEFAULT_APP_URLS, DEFAULT_DARWIN_APPS, DesktopProfile
+from nanobot.jarvis.desktop_profile import DesktopProfile
 from nanobot.security.permission_gate import GateStatus, PermissionGate
 
 ExecLauncher = Callable[[list[str]], tuple[int, str]]
-
-_APP_URL_MAP: dict[str, str] = DEFAULT_APP_URLS
-_DARWIN_APP_NAMES: dict[str, str] = DEFAULT_DARWIN_APPS
 
 
 def _default_launcher(cmd: list[str], *, env: dict[str, str] | None = None) -> tuple[int, str]:
@@ -223,7 +220,7 @@ class DesktopControlTool(Tool):
 
         if action in ("open_app", "focus_window"):
             key = target.lower()
-            app_urls = self.profile.app_urls or _APP_URL_MAP
+            app_urls = self.profile.app_urls
             if key in app_urls:
                 rc, out = self._open_url_cmd(app_urls[key])
                 if rc != 0:
@@ -242,6 +239,9 @@ class DesktopControlTool(Tool):
             return self.verifier.verify_app_running(target, action=action)
 
         if action == "open_url":
+            url_check = self.verifier.verify_url_syntax(target)
+            if not url_check.ok:
+                return url_check
             rc, out = self._open_url_cmd(target)
             return self.verifier.verify_command_receipt(
                 tool_name=self.name, action=action, return_code=rc, stdout_text=out or f"opened {target}"

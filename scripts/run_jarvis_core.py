@@ -19,8 +19,13 @@ from nanobot.bus.queue import MessageBus
 from nanobot.config.loader import load_config
 from nanobot.execution.verifier import PostConditionVerifier
 from nanobot.jarvis.desktop_profile import write_default_desktop_profile
-from nanobot.jarvis.dual_llm_config import write_jarvis_config
+from nanobot.jarvis.dual_llm_config import (
+    build_jarvis_config_dict,
+    context_budget_report,
+    write_jarvis_config,
+)
 from nanobot.jarvis.esp32_bridge import ESP32BridgeConfig, ESP32VoiceBridge, default_local_stt
+from nanobot.jarvis.fast_router import list_supported_fast_apps
 from nanobot.jarvis.meeting_worker import MeetingWorkerQueue
 from nanobot.providers.factory import load_provider_snapshot
 from nanobot.security.permission_gate import PermissionGate
@@ -90,12 +95,35 @@ async def _serve_bridge(
         )
         register_default_tools(loop, tools_config=cfg.tools, network_config=cfg.network)
 
+        def _extract_tts_payload(raw_text: str) -> tuple[str, str | None]:
+            clean = raw_text.strip()
+            ticket_id: str | None = None
+            if clean.startswith("{"):
+                try:
+                    data = json.loads(clean)
+                    if isinstance(data, dict):
+                        ticket_id = str(data.get("ticket_id")) if data.get("ticket_id") else None
+                        if ticket_id:
+                            return f"Confirmation required. Approve ticket {ticket_id} to continue.", ticket_id
+                        if data.get("ok") is True and data.get("action"):
+                            return f"Completed {data['action']}.", None
+                        if data.get("error_message"):
+                            return str(data["error_message"]), None
+                except Exception:
+                    pass
+            return clean, None
+
         async def _forward_outbound() -> None:
             while True:
                 out = await bus.consume_outbound()
+                if getattr(out, "event", None) is not None:
+                    continue
+                if not str(out.content or "").strip():
+                    continue
                 if out.channel == "websocket" and str(out.chat_id).startswith("esp32:"):
                     dev_id = str(out.chat_id).split("esp32:", 1)[1]
-                    await bridge.send_reply(dev_id, out.content)
+                    spoken, ticket_id = _extract_tts_payload(out.content)
+                    await bridge.send_reply(dev_id, spoken, ticket_id=ticket_id)
 
         loop_task = asyncio.create_task(loop.run())
         outbound_task = asyncio.create_task(_forward_outbound())
@@ -131,7 +159,9 @@ def _print_workspace_stats(workspace: Path) -> None:
         "pending_tickets": len(gate.list_pending()),
         "recent_receipts": len(verifier.list_recent(limit=100)),
         "failed_receipts": len(verifier.list_failures(limit=100)),
+        "last_receipt": verifier.get_last_receipt(),
         "meeting_jobs": queue.stats(),
+        "fast_path_apps": list_supported_fast_apps(),
     }
     print(json.dumps(report, indent=2))
 
@@ -152,7 +182,8 @@ def main() -> None:
 
     if args.init_config:
         path = write_jarvis_config(args.init_config, workspace=args.workspace)
-        print(f"Generated validated config at {path}")
+        budget = context_budget_report(build_jarvis_config_dict(workspace=args.workspace))
+        print(f"Generated validated config at {path} (budget={json.dumps(budget)})")
         return
     if args.init_profile:
         path = write_default_desktop_profile(args.init_profile)

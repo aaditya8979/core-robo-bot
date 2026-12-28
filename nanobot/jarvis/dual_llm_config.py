@@ -26,6 +26,10 @@ def build_jarvis_config_dict(
     email_address: str = "",
 ) -> dict[str, Any]:
     """Generate a nanobot Config dictionary tuned for 3B-7B Cloud primary + Ollama local backup."""
+    if not validate_endpoint_url(cloud_vllm_api_base):
+        raise ValueError(f"Invalid cloud_vllm_api_base URL: {cloud_vllm_api_base!r}")
+    if not validate_endpoint_url(local_ollama_api_base):
+        raise ValueError(f"Invalid local_ollama_api_base URL: {local_ollama_api_base!r}")
     return {
         "agents": {
             "defaults": {

@@ -235,6 +235,7 @@ class PostConditionVerifier:
                     receipt.error_message,
                 ),
             )
+        self.prune_old_receipts(keep_latest=1000)
 
     def list_failures(self, *, limit: int = 200) -> list[dict[str, Any]]:
         with self._connect() as conn:

@@ -359,6 +359,7 @@ class PermissionGate:
 
     def list_pending(self) -> list[dict[str, Any]]:
         now = time.time()
+        self.purge_expired_tickets(now=now)
         with self._connect() as conn:
             rows = conn.execute(
                 """

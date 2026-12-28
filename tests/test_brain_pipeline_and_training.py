@@ -6,15 +6,19 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from nanobot.agent.context import ContextBuilder
+from nanobot.agent.tools.desktop_control import DesktopControlTool
 from nanobot.agent.tools.email_check import EmailCheckTool
 from nanobot.agent.tools.loader import ToolLoader
 from nanobot.agent.tools.message import MessageTool
 from nanobot.bus.events import OutboundMessage
+from nanobot.bus.queue import MessageBus
 from nanobot.config.schema import Config
 from nanobot.execution.verifier import PostConditionVerifier
-from nanobot.jarvis.dual_llm_config import write_jarvis_config
-from nanobot.jarvis.esp32_bridge import default_local_stt
+from nanobot.jarvis.dual_llm_config import build_jarvis_config_dict, write_jarvis_config
+from nanobot.jarvis.esp32_bridge import ESP32VoiceBridge, default_local_stt
 from nanobot.security.permission_gate import PermissionGate
 from scripts.eval_jarvis_brain import _offline_smoke_responses, score_eval_predictions
 from scripts.generate_brain_dataset import generate_all
@@ -178,3 +182,31 @@ def test_local_stt_custom_hook_and_updated_example_config(tmp_path: Path, monkey
         check=True,
     )
     assert "Qwen/Qwen2.5-7B-Instruct" in proc.stdout
+
+
+def test_wired_url_syntax_silence_gate_and_endpoint_validation(tmp_path: Path) -> None:
+    desktop = DesktopControlTool(workspace=tmp_path)
+    bad_url = asyncio.run(desktop.execute(action="open_url", target="ftp://bad.host"))
+    assert bad_url.is_error
+
+    with pytest.raises(ValueError):
+        build_jarvis_config_dict(cloud_vllm_api_base="ftp://not-http")
+
+    stt_calls = 0
+
+    async def _stt(_wav: Path) -> str:
+        nonlocal stt_calls
+        stt_calls += 1
+        return "youtube kholo"
+
+    bus = MessageBus()
+    bridge = ESP32VoiceBridge(bus, permission_gate=PermissionGate(tmp_path / "g.db"), transcribe_fn=_stt)
+    bridge._buffers["d1"].extend(b"\x00\x00" * 1600)
+    assert asyncio.run(bridge._flush_audio_buffer("d1")) == ""
+    assert stt_calls == 0
+
+    bridge._buffers["d1"].extend(b"\x01\x00" * 1600)
+    assert asyncio.run(bridge._flush_audio_buffer("d1")) == "youtube kholo"
+    inbound = asyncio.run(bus.consume_inbound())
+    assert inbound.metadata["intent_category"] == "cat1_fast"
+
