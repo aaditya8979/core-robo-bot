@@ -126,13 +126,23 @@ class ToolCallRequest:
         return tool_call
 
 
+def _strip_tool_arg_wrappers(text: str) -> str:
+    cleaned = text.strip()
+    if cleaned.startswith("<tool_call>") and cleaned.endswith("</tool_call>"):
+        cleaned = cleaned[len("<tool_call>") : -len("</tool_call>")].strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+    return cleaned
+
+
 def parse_tool_arguments(arguments: Any) -> Any:
     if arguments is None:
         return {}
     if not isinstance(arguments, str):
         return arguments
 
-    stripped = arguments.strip()
+    stripped = _strip_tool_arg_wrappers(arguments)
     if not stripped:
         return {}
 
