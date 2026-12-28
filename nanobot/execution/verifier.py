@@ -50,6 +50,16 @@ _APP_PROCESS_ALIASES: dict[str, tuple[str, ...]] = {
     "calculator": ("Calculator", "calc.exe", "gnome-calculator"),
     "calendar": ("Calendar",),
     "messages": ("Messages",),
+    "slack": ("Slack",),
+    "discord": ("Discord",),
+    "zoom": ("zoom.us", "Zoom"),
+    "microsoft teams": ("Microsoft Teams", "Teams"),
+    "notion": ("Notion",),
+    "obsidian": ("Obsidian",),
+    "postman": ("Postman",),
+    "iterm": ("iTerm2",),
+    "warp": ("Warp",),
+    "vlc": ("VLC", "vlc"),
 }
 
 ProbeRunner = Callable[[list[str]], tuple[int, str]]
