@@ -52,12 +52,14 @@ def match_fast_path(user_text: str) -> FastPathCommand | None:
         return None
 
     low = text.lower()
-    if re.search(r"\b(?:mute|awaz\s+band)\b", low):
+    if re.search(r"\b(?:mute|awaz\s+band|awaaz\s+band|chup\s+ho\s+ja)\b", low):
         return FastPathCommand("desktop_control", {"action": "mute"}, "cat1", "mute")
-    if re.search(r"\b(?:volume\s+up|awaz\s+badhao)\b", low):
+    if re.search(r"\b(?:volume\s+up|awaz\s+badhao|awaaz\s+tej\s+karo)\b", low):
         return FastPathCommand("desktop_control", {"action": "volume_up"}, "cat1", "volume_up")
-    if re.search(r"\b(?:volume\s+down|awaz\s+kam)\b", low):
+    if re.search(r"\b(?:volume\s+down|awaz\s+kam|awaaz\s+dheemi\s+karo)\b", low):
         return FastPathCommand("desktop_control", {"action": "volume_down"}, "cat1", "volume_down")
+    if re.search(r"\b(?:gaana\s+chalao|play\s+spotify)\b", low):
+        return FastPathCommand("desktop_control", {"action": "open_app", "target": "Spotify"}, "cat1", "open_app:Spotify")
     if re.search(r"\b(?:take\s+a?\s*screenshot|screenshot\s+lo)\b", low):
         return FastPathCommand("desktop_control", {"action": "screenshot"}, "cat1", "screenshot")
 
