@@ -1,0 +1,57 @@
+{
+  "app_urls": {
+    "youtube": "https://www.youtube.com",
+    "gmail": "https://mail.google.com"
+  },
+  "darwin_apps": {
+    "whatsapp": "WhatsApp",
+    "camera": "Photo Booth",
+    "chrome": "Google Chrome",
+    "edge": "Microsoft Edge",
+    "finder": "Finder",
+    "terminal": "Terminal",
+    "notes": "Notes",
+    "spotify": "Spotify",
+    "code": "Visual Studio Code",
+    "slack": "Slack",
+    "zoom": "zoom.us"
+  },
+  "windows_apps": {
+    "whatsapp": "whatsapp:",
+    "camera": "microsoft.windows.camera:",
+    "chrome": "chrome.exe",
+    "edge": "msedge.exe",
+    "explorer": "explorer.exe",
+    "terminal": "wt.exe",
+    "powershell": "powershell.exe",
+    "notepad": "notepad.exe",
+    "spotify": "spotify:",
+    "code": "code",
+    "calculator": "calc.exe",
+    "settings": "ms-settings:"
+  },
+  "extra_allowed_apps": [
+    "edge",
+    "microsoft edge",
+    "explorer",
+    "notepad",
+    "powershell",
+    "cmd",
+    "settings"
+  ],
+  "extra_fast_paths": [
+    {
+      "pattern": "^demo\\s+(?:kholo|open)$",
+      "tool_name": "desktop_control",
+      "args": {
+        "action": "open_url",
+        "target": "https://github.com/aaditya8979/core-robo-bot"
+      },
+      "rule": "custom:demo"
+    }
+  ],
+  "windows_volume_steps": 5,
+  "fast_path_enabled": true,
+  "top_k_tool_filtering": true,
+  "top_k_max_tools": 8
+}
