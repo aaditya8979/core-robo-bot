@@ -218,6 +218,7 @@ class AgentDefaults(Base):
     fast_path_desktop: bool = False
     top_k_tool_filtering: bool = False
     top_k_max_tools: int = Field(default=8, ge=4, le=20)
+    compact_system_prompt: bool = False
     max_concurrent_subagents: int = Field(default=4, ge=1)
     max_tool_result_chars: int = 16_000
     langfuse_enabled: bool = True
@@ -470,6 +471,7 @@ class ToolsConfig(Base):
     )
     max_session_messages_per_minute: int = Field(default=6, ge=1)
     restrict_to_workspace: bool = False
+    enforce_external_message_gate: bool = False
     webui_allow_local_service_access: bool = Field(
         default=True,
         validation_alias=AliasChoices(

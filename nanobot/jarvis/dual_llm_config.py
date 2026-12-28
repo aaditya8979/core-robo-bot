@@ -41,6 +41,7 @@ def build_jarvis_config_dict(
                 "fast_path_desktop": True,
                 "top_k_tool_filtering": True,
                 "top_k_max_tools": 8,
+                "compact_system_prompt": True,
                 "fallback_models": [
                     {
                         "provider": "ollama",
@@ -81,6 +82,7 @@ def build_jarvis_config_dict(
         },
         "tools": {
             "restrict_to_workspace": False,
+            "enforce_external_message_gate": True,
             "exec": {
                 "enable": True,
                 "max_runtime": 30,

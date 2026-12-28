@@ -390,3 +390,15 @@ class PostConditionVerifier:
                 (limit,),
             )
             return cur.rowcount
+
+    def format_failure_lessons(self, *, limit: int = 3) -> str:
+        """Render concise recent failure avoidance hints for small-LLM runtime prompts."""
+        failures = self.list_failures(limit=max(1, limit))
+        if not failures:
+            return ""
+        lines = ["# Recent Execution Failure Lessons (Do Not Repeat)"]
+        for row in failures:
+            err = row.get("error_code") or "ERROR"
+            msg = str(row.get("error_message") or row.get("evidence") or "")[:120]
+            lines.append(f"- {row['tool_name']}({row['action']}) failed [{err}]: {msg}")
+        return "\n".join(lines)

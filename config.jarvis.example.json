@@ -13,6 +13,7 @@
       "fast_path_desktop": true,
       "top_k_tool_filtering": true,
       "top_k_max_tools": 8,
+      "compact_system_prompt": true,
       "fallback_models": [
         {
           "provider": "ollama",
@@ -53,6 +54,7 @@
   },
   "tools": {
     "restrict_to_workspace": false,
+    "enforce_external_message_gate": true,
     "exec": {
       "enable": true,
       "max_runtime": 30

@@ -1905,6 +1905,16 @@ class AgentLoop:
         *,
         initial_message: InboundMessage | None,
     ) -> Callable[[TranscriptInput], list[dict[str, Any]]]:
+        compact = bool(getattr(run_ctx.settings, "compact_system_prompt", False))
+        extra_guidance: str | None = None
+        if compact:
+            db_path = run_ctx.effective_scope.project_path / "jarvis_state.db"
+            if db_path.is_file():
+                from nanobot.execution.verifier import PostConditionVerifier
+
+                lessons = PostConditionVerifier(db_path).format_failure_lessons(limit=3)
+                extra_guidance = lessons or None
+
         transcript_builder = partial(
             self.context.build_transcript,
             channel=run_ctx.request_ctx.channel,
@@ -1912,6 +1922,8 @@ class AgentLoop:
             include_memory=run_ctx.include_memory,
             has_cron=run_ctx.effective_tools.has("cron"),
             mcp_servers=mcp_server_directory(run_ctx.effective_tools),
+            compact_prompt=compact,
+            extra_guidance=extra_guidance,
         )
         hidden_marker = (
             internal_continuation_meta()
