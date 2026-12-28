@@ -122,8 +122,25 @@ def select_top_k_tool_names(user_text: str, *, max_tools: int = 6) -> list[str]:
     if any(k in low for k in ("search", "google", "website", "url", "browse")):
         add("web_search")
         add("web_fetch")
+    if any(k in low for k in ("file", "read", "grep", "code", "workspace", "log", "folder")):
+        add("read_file")
+        add("grep")
+        add("find_files")
+    if any(k in low for k in ("shell", "command", "script", "process", "terminal", "status")):
+        add("exec")
+        add("list_exec_sessions")
 
     for fallback in ("desktop_control", "message", "permission_confirm", "read_file", "web_search", "meeting_worker"):
         add(fallback)
 
     return selected[:max_tools]
+
+
+def classify_intent_category(user_text: str) -> str:
+    """Classify utterance into Category 1 fast-path, Category 2 planner, or Category 3 worker."""
+    if match_fast_path(user_text) is not None:
+        return "cat1_fast"
+    low = (user_text or "").lower()
+    if any(k in low for k in ("meet.google.com", "zoom.us", "teams.microsoft.com", "attend my", "join meet")):
+        return "cat3_autonomous_worker"
+    return "cat2_multi_step"
