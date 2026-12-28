@@ -21,10 +21,12 @@
 #define DAC_CHANNEL DAC_CHANNEL_1
 
 #define SAMPLE_RATE 16000
+#define STATUS_HEARTBEAT_MS 30000
 
 WebSocketsClient webSocket;
 volatile bool isRecording = false;
 volatile bool confirmPressed = false;
+unsigned long lastHeartbeatMs = 0;
 String pendingTicketId = "";
 
 void setupWifi() {
@@ -142,5 +144,13 @@ void loop() {
     webSocket.sendTXT(ack);
     pendingTicketId = "";
     delay(400);
+  }
+
+  unsigned long nowMs = millis();
+  if (nowMs - lastHeartbeatMs >= STATUS_HEARTBEAT_MS) {
+    lastHeartbeatMs = nowMs;
+    if (WiFi.status() == WL_CONNECTED) {
+      webSocket.sendTXT("{\"type\":\"status\"}");
+    }
   }
 }
