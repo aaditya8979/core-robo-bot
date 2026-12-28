@@ -49,6 +49,23 @@ def pcm16_duration_ms(
     return round((len(pcm_bytes) / bytes_per_sec) * 1000.0, 2)
 
 
+def trim_leading_silence(pcm_bytes: bytes, *, threshold: int = 300, frame_samples: int = 160) -> bytes:
+    """Drop leading quiet 16-bit PCM frames below peak amplitude threshold."""
+    if not pcm_bytes or len(pcm_bytes) < 2:
+        return pcm_bytes
+    import array
+
+    samples = array.array("h")
+    usable = len(pcm_bytes) - (len(pcm_bytes) % 2)
+    samples.frombytes(pcm_bytes[:usable])
+    step = max(1, frame_samples)
+    for idx in range(0, len(samples), step):
+        chunk = samples[idx : idx + step]
+        if chunk and max(abs(s) for s in chunk) >= threshold:
+            return pcm_bytes[idx * 2 :]
+    return b""
+
+
 def pcm16_to_wav_bytes(pcm_bytes: bytes, *, sample_rate: int = 16000, channels: int = 1, sample_width: int = 2) -> bytes:
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
