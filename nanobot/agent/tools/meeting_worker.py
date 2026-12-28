@@ -59,11 +59,11 @@ class MeetingWorkerTool(Tool):
         return {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["schedule", "status", "list"]},
+                "action": {"type": "string", "enum": ["schedule", "status", "list", "stats", "cancel"]},
                 "meet_url": {"type": "string", "description": "HTTPS Google Meet/Zoom/Teams URL."},
                 "scheduled_time": {"type": "string", "description": "ISO time or 'now'."},
                 "deliver_to": {"type": "string", "description": "Target channel/destination (phone/email/telegram)."},
-                "job_id": {"type": "string", "description": "Existing job_id when action='status'."},
+                "job_id": {"type": "string", "description": "Existing job_id when action='status' or 'cancel'."},
                 "ticket_id": {"type": "string", "description": "Approved PermissionGate ticket_id for scheduling."},
             },
             "required": ["action"],
@@ -73,6 +73,14 @@ class MeetingWorkerTool(Tool):
         action = str(kwargs.get("action") or "list").strip().lower()
         if action == "list":
             return json.dumps({"jobs": self.queue.list_jobs()}, ensure_ascii=False)
+        if action == "stats":
+            return json.dumps(self.queue.stats(), ensure_ascii=False)
+        if action == "cancel":
+            job_id = str(kwargs.get("job_id") or "").strip()
+            if not job_id:
+                return ToolResult.error("job_id is required to cancel a meeting job.", error_code="MISSING_JOB_ID")
+            cancelled = self.queue.cancel_job(job_id)
+            return json.dumps({"job_id": job_id, "cancelled": cancelled}, ensure_ascii=False)
         if action == "status":
             job_id = str(kwargs.get("job_id") or "").strip()
             job = self.queue.get_job(job_id) if job_id else None
