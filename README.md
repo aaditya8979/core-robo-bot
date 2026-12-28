@@ -17,12 +17,13 @@ A modular, self-hosted personal OS automation engine bridging physical **ESP32-S
 # Install dependencies into .venv (Python 3.11+)
 uv venv .venv && uv pip install --python .venv/bin/python -e ".[dev]"
 
-# Verify integration, tool loader, security, and bus tests
-.venv/bin/pytest -v tests/test_jarvis_core_integration.py tests/tools/test_tool_loader.py tests/security/ tests/bus/
+# Verify integration, tool loader, security, bus, and live brain smoke tests
+.venv/bin/pytest -v tests/test_jarvis_core_integration.py tests/test_verifier_diagnostics.py tests/test_jarvis_router.py tests/test_esp32_protocol.py tests/test_jarvis_tools_extended.py tests/test_jarvis_scripts.py tests/test_jarvis_brain_smoke.py tests/tools/test_tool_loader.py tests/security/ tests/bus/
 
-# Generate starter configuration & start ESP32 Voice Bridge
+# Generate starter configuration, start ESP32 Voice Bridge, and run standalone smoke check
 .venv/bin/python scripts/run_jarvis_core.py --init-config ./config.jarvis.local.json
 .venv/bin/python scripts/run_jarvis_core.py --port 8766 --workspace ./workspace
+.venv/bin/python scripts/verify_jarvis_brain.py
 ```
 
 See [LICENSE](./LICENSE) and [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for license terms.
