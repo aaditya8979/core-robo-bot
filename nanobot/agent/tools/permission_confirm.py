@@ -31,6 +31,18 @@ class PermissionConfirmTool(Tool):
     def set_context(self, ctx: RequestContext) -> None:
         self._req_ctx = ctx
 
+    def normalize_params(self, params: dict[str, Any]) -> dict[str, Any]:
+        out = dict(params)
+        if "ticket_id" not in out:
+            for alias in ("ticket", "id", "code"):
+                val = out.pop(alias, None)
+                if val is not None and str(val).strip():
+                    out["ticket_id"] = str(val).strip()
+                    break
+        if isinstance(out.get("action"), str):
+            out["action"] = out["action"].strip().lower()
+        return out
+
     @property
     def name(self) -> str:
         return "permission_confirm"

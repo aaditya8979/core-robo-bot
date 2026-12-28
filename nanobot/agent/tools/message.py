@@ -137,6 +137,11 @@ class MessageTool(Tool):
         from nanobot.utils.helpers import strip_think
 
         content = strip_think(content)
+        if not content.strip() and not media:
+            return ToolResult.error(
+                "Error: Message content cannot be empty.",
+                error_code="EMPTY_MESSAGE",
+            )
 
         button_rows: list[list[str]] | None = None
         if buttons is not None:

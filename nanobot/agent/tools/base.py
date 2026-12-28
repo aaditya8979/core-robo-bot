@@ -111,6 +111,10 @@ class Tool(ABC):
     def error(content: str) -> ToolResult:
         return ToolResult.error(content)
 
+    def normalize_params(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Optional hook for normalizing small-LLM parameter aliases before validation."""
+        return params
+
     def validate_params(self, params: dict[str, Any]) -> list[str]:
         if not isinstance(cast(object, params), dict):
             return [f"parameters must be an object, got {type(params).__name__}"]

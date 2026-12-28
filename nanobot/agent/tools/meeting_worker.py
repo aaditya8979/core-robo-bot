@@ -43,6 +43,32 @@ class MeetingWorkerTool(Tool):
     def set_context(self, ctx: RequestContext) -> None:
         self._req_ctx = ctx
 
+    def normalize_params(self, params: dict[str, Any]) -> dict[str, Any]:
+        out = dict(params)
+        if "meet_url" not in out:
+            for alias in ("url", "meeting_url", "link"):
+                val = out.pop(alias, None)
+                if val is not None and str(val).strip():
+                    out["meet_url"] = str(val).strip()
+                    break
+        if "scheduled_time" not in out:
+            for alias in ("time", "schedule_time", "at"):
+                val = out.pop(alias, None)
+                if val is not None and str(val).strip():
+                    out["scheduled_time"] = str(val).strip()
+                    break
+        if "job_id" not in out and "job" in out:
+            val = out.pop("job", None)
+            if val is not None:
+                out["job_id"] = str(val).strip()
+        if "ticket_id" not in out and "ticket" in out:
+            val = out.pop("ticket", None)
+            if val is not None:
+                out["ticket_id"] = str(val).strip()
+        if isinstance(out.get("action"), str):
+            out["action"] = out["action"].strip().lower()
+        return out
+
     @property
     def name(self) -> str:
         return "meeting_worker"

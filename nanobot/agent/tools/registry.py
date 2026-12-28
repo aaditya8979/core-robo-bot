@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import TYPE_CHECKING, Any, TypeGuard, cast
 
 from nanobot.agent.tools.base import Tool, ToolResult
@@ -42,6 +43,10 @@ class ToolRegistry:
 
     def excluding(self, disabled: frozenset[str]) -> ToolRegistry:
         return _AllowedTools(self, disabled) if disabled - self.disabled_names else self
+
+    def with_schema_whitelist(self, visible_names: frozenset[str]) -> ToolRegistry:
+        """Restrict tool schemas advertised to the LLM without breaking direct tool resolution."""
+        return _TopKSchemaRegistry(self, visible_names)
 
     def get(self, name: str) -> Tool | None:
         return self._tools.get(name)
@@ -135,7 +140,7 @@ class ToolRegistry:
                 )
             )
 
-        arguments = cast(dict[str, Any], params)
+        arguments = tool.normalize_params(cast(dict[str, Any], params))
         errors = tool.validate_params(arguments)
         if errors:
             return tool, arguments, (
@@ -151,14 +156,21 @@ class ToolRegistry:
             return value
 
         stripped = value.strip()
+        if stripped.startswith("<tool_call>") and stripped.endswith("</tool_call>"):
+            stripped = stripped[len("<tool_call>") : -len("</tool_call>")].strip()
+        if stripped.startswith("```"):
+            lines = stripped.splitlines()
+            if len(lines) >= 2 and lines[-1].strip() == "```":
+                stripped = "\n".join(lines[1:-1]).strip()
         if not stripped:
             return {}
 
         if not stripped.startswith(("{", "[")):
             return value
 
+        cleaned = re.sub(r",\s*([}\]])", r"\1", stripped)
         try:
-            parsed = json.loads(stripped)
+            parsed = json.loads(cleaned)
         except Exception:
             return value
 
@@ -231,4 +243,33 @@ class _AllowedTools(ToolRegistry):
         if snapshot is not self._snapshot or self._cached_definitions is None:
             self._snapshot = snapshot
             self._cached_definitions = [s for s in snapshot if self._schema_name(s) not in self.disabled_names]
+        return self._cached_definitions
+
+
+class _TopKSchemaRegistry(ToolRegistry):
+    """Schema-filtered view over a ToolRegistry that keeps all tools callable."""
+
+    def __init__(self, source: ToolRegistry, visible_names: frozenset[str]) -> None:
+        super().__init__()
+        self._source = source
+        self.disabled_names = source.disabled_names
+        self._visible_names = visible_names
+        self._snapshot: list[dict[str, Any]] | None = None
+
+    def get(self, name: str) -> Tool | None:
+        return self._source.get(name)
+
+    @property
+    def tool_names(self) -> list[str]:
+        return self._source.tool_names
+
+    def __len__(self) -> int:
+        return len(self._source)
+
+    def get_definitions(self) -> list[dict[str, Any]]:
+        snapshot = self._source.get_definitions()
+        if snapshot is not self._snapshot or self._cached_definitions is None:
+            self._snapshot = snapshot
+            filtered = [s for s in snapshot if self._schema_name(s) in self._visible_names]
+            self._cached_definitions = filtered or snapshot
         return self._cached_definitions
