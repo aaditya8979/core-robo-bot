@@ -4,6 +4,13 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
+
+
+def validate_endpoint_url(url: str) -> bool:
+    """Return True when an inference endpoint uses HTTP/HTTPS with a hostname."""
+    parsed = urlparse((url or "").strip())
+    return parsed.scheme in ("http", "https") and bool(parsed.hostname)
 
 
 def build_jarvis_config_dict(
