@@ -9,6 +9,7 @@ from pathlib import Path
 
 from nanobot.bus.queue import MessageBus
 from nanobot.execution.verifier import PostConditionVerifier
+from nanobot.jarvis.desktop_profile import write_default_desktop_profile
 from nanobot.jarvis.dual_llm_config import write_jarvis_config
 from nanobot.jarvis.esp32_bridge import ESP32BridgeConfig, ESP32VoiceBridge
 from nanobot.jarvis.meeting_worker import MeetingWorkerQueue
@@ -65,6 +66,7 @@ def _print_workspace_stats(workspace: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run JarvisCore utilities & ESP32 Voice Bridge")
     parser.add_argument("--init-config", help="Write starter config JSON to target path and exit")
+    parser.add_argument("--init-profile", help="Write configurable Windows/macOS desktop_profile.json and exit")
     parser.add_argument("--stats", action="store_true", help="Print SQLite receipt, gate, and worker stats and exit")
     parser.add_argument("--pending", action="store_true", help="Print active pending Tier-2 tickets and exit")
     parser.add_argument("--show-audit", action="store_true", help="Print recent PermissionGate audit decisions and exit")
@@ -76,6 +78,10 @@ def main() -> None:
     if args.init_config:
         path = write_jarvis_config(args.init_config, workspace=args.workspace)
         print(f"Generated validated config at {path}")
+        return
+    if args.init_profile:
+        path = write_default_desktop_profile(args.init_profile)
+        print(f"Generated configurable desktop profile at {path}")
         return
 
     ws = Path(args.workspace)

@@ -15,6 +15,7 @@ Modular personal automation runtime integrating hardware voice ingress, determin
 | **OS Desktop Control Tool** | [`desktop_control.py`](./nanobot/agent/tools/desktop_control.py) | Auto-discovered `Tool` supporting verified launch/focus/read probes (`check_app_running`, `get_frontmost_app`) |
 | **Tier-2 Approval Tool** | [`permission_confirm.py`](./nanobot/agent/tools/permission_confirm.py) | Inspects, lists, and resolves pending tickets strictly from verified direct user turns (never system/background turns) |
 | **Category 3 Meeting Worker Tool** | [`meeting_worker.py`](./nanobot/agent/tools/meeting_worker.py) | Asynchronous Google Meet / Zoom / Teams scheduler (`schedule`, `status`, `list`, `stats`, `cancel`) |
+| **Windows / macOS Desktop Profile** | [`desktop_profile.py`](./nanobot/jarvis/desktop_profile.py) | Workspace JSON ([`desktop_profile.example.json`](./desktop_profile.example.json)) configuring browser/app targets, process aliases, and custom fast-path rules across Windows & macOS |
 | **Cloud + Local Failover Config** | [`config.jarvis.example.json`](./config.jarvis.example.json) | Cloud `vLLM` primary (`Qwen/Qwen2.5-7B-Instruct`, 32K context) + Local `Ollama` fallback (`qwen3:4b`) |
 | **Phase 2 Failure Exporter** | [`export_failure_traces.py`](./scripts/export_failure_traces.py) | Exports failed `jarvis_state.db` runs into JSONL trajectories for cloud fine-tuning |
 
@@ -26,8 +27,9 @@ cd /Users/aadityaagarwal/Downloads/genesis/core
 # Run Jarvis Core + upstream security/tool suites
 .venv/bin/pytest tests/test_jarvis_core_integration.py tests/tools/test_tool_loader.py tests/security/ tests/bus/
 
-# Generate a starter config file
+# Generate starter config and cross-platform Windows/macOS desktop profile
 .venv/bin/python scripts/run_jarvis_core.py --init-config ./config.jarvis.local.json
+.venv/bin/python scripts/run_jarvis_core.py --init-profile ./workspace/desktop_profile.json
 
 # Start the ESP32 Voice WebSocket Bridge (ws://0.0.0.0:8766)
 .venv/bin/python scripts/run_jarvis_core.py --port 8766 --workspace ./workspace
