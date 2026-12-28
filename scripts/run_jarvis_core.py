@@ -1,51 +1,124 @@
-"""Unified launcher for ESP32 Voice Bridge + Jarvis Core configuration & bus diagnostics."""
+"""Unified launcher for ESP32 Voice Bridge + live Jarvis Brain AgentLoop + diagnostics."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
 import json
+from contextlib import suppress
 from pathlib import Path
 
+from loguru import logger
+
+from nanobot.agent.context import ContextBuilder
+from nanobot.agent.loop import AgentLoop
+from nanobot.agent.model_runtime import ModelRuntimeResolver
+from nanobot.agent.tool_assembly import register_default_tools
+from nanobot.agent.tools.registry import ToolRegistry
 from nanobot.bus.queue import MessageBus
+from nanobot.config.loader import load_config
 from nanobot.execution.verifier import PostConditionVerifier
 from nanobot.jarvis.desktop_profile import write_default_desktop_profile
 from nanobot.jarvis.dual_llm_config import write_jarvis_config
-from nanobot.jarvis.esp32_bridge import ESP32BridgeConfig, ESP32VoiceBridge
+from nanobot.jarvis.esp32_bridge import ESP32BridgeConfig, ESP32VoiceBridge, default_local_stt
 from nanobot.jarvis.meeting_worker import MeetingWorkerQueue
+from nanobot.providers.factory import load_provider_snapshot
 from nanobot.security.permission_gate import PermissionGate
+from nanobot.session.manager import SessionManager
 
 
-async def _serve_bridge(host: str, port: int, workspace: Path) -> None:
+async def _transcribe_with_local_fallback(wav_path: Path, *, config_path: Path | None = None) -> str:
+    local_text = await default_local_stt(wav_path)
+    if local_text:
+        return local_text
+    try:
+        from nanobot.audio.transcription import (
+            resolve_transcription_config,
+            transcribe_audio_file,
+        )
+
+        cfg = load_config(config_path)
+        eff = resolve_transcription_config(cfg)
+        if eff.configured:
+            return await transcribe_audio_file(wav_path, eff)
+    except Exception as exc:
+        logger.debug("Cloud STT fallback skipped: {}", exc)
+    return ""
+
+
+async def _serve_bridge(
+    host: str,
+    port: int,
+    workspace: Path,
+    *,
+    config_path: Path | None = None,
+    serve_brain: bool = False,
+) -> None:
     bus = MessageBus()
+    workspace.mkdir(parents=True, exist_ok=True)
     gate = PermissionGate(workspace / "jarvis_state.db")
-
-    async def _noop_transcribe(wav_path: Path) -> str:
-        try:
-            from nanobot.audio.transcription import (
-                resolve_transcription_config,
-                transcribe_audio_file,
-            )
-            from nanobot.config.loader import load_config
-
-            return await transcribe_audio_file(wav_path, resolve_transcription_config(load_config()))
-        except Exception:
-            return ""
 
     bridge = ESP32VoiceBridge(
         bus,
         permission_gate=gate,
-        transcribe_fn=_noop_transcribe,
+        transcribe_fn=lambda wav: _transcribe_with_local_fallback(wav, config_path=config_path),
         config=ESP32BridgeConfig(host=host, port=port),
     )
     await bridge.start()
-    print(f"JarvisCore ESP32 Bridge live on ws://{host}:{port} (Ctrl+C to stop)")
+
+    loop: AgentLoop | None = None
+    loop_task: asyncio.Task[None] | None = None
+    outbound_task: asyncio.Task[None] | None = None
+
+    if serve_brain:
+        cfg = load_config(config_path)
+        snap = load_provider_snapshot(config_path)
+        defaults = cfg.agents.defaults.model_copy(update={"workspace": str(workspace)})
+        resolver = ModelRuntimeResolver.from_provider(
+            snap.provider,
+            model=snap.model,
+            context_window_tokens=snap.context_window_tokens,
+        )
+        loop = AgentLoop(
+            bus=bus,
+            runtime_resolver=resolver,
+            settings=defaults,
+            context_builder=ContextBuilder(workspace, timezone=defaults.timezone),
+            session_manager=SessionManager(workspace),
+            tool_registry=ToolRegistry(),
+            restrict_to_workspace=cfg.tools.restrict_to_workspace,
+        )
+        register_default_tools(loop, tools_config=cfg.tools, network_config=cfg.network)
+
+        async def _forward_outbound() -> None:
+            while True:
+                out = await bus.consume_outbound()
+                if out.channel == "websocket" and str(out.chat_id).startswith("esp32:"):
+                    dev_id = str(out.chat_id).split("esp32:", 1)[1]
+                    await bridge.send_reply(dev_id, out.content)
+
+        loop_task = asyncio.create_task(loop.run())
+        outbound_task = asyncio.create_task(_forward_outbound())
+        print(f"JarvisCore Brain + ESP32 Bridge live on ws://{host}:{port} (model={snap.model})")
+    else:
+        print(f"JarvisCore ESP32 Bridge live on ws://{host}:{port} (bridge-only mode, Ctrl+C to stop)")
+
     try:
-        while True:
-            msg = await bus.consume_inbound()
-            fast = msg.metadata.get("fast_path")
-            print(f"[INBOUND] {msg.sender_id}: {msg.content!r} fast_path={fast}")
+        if serve_brain and loop_task is not None:
+            await loop_task
+        else:
+            while True:
+                msg = await bus.consume_inbound()
+                fast = msg.metadata.get("fast_path")
+                print(f"[INBOUND] {msg.sender_id}: {msg.content!r} fast_path={fast}")
     finally:
+        if loop is not None:
+            loop.stop()
+        for task in (loop_task, outbound_task):
+            if task is not None and not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
         await bridge.stop()
 
 
@@ -64,12 +137,14 @@ def _print_workspace_stats(workspace: Path) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run JarvisCore utilities & ESP32 Voice Bridge")
+    parser = argparse.ArgumentParser(description="Run JarvisCore utilities & ESP32 Voice Brain Bridge")
     parser.add_argument("--init-config", help="Write starter config JSON to target path and exit")
     parser.add_argument("--init-profile", help="Write configurable Windows/macOS desktop_profile.json and exit")
     parser.add_argument("--stats", action="store_true", help="Print SQLite receipt, gate, and worker stats and exit")
     parser.add_argument("--pending", action="store_true", help="Print active pending Tier-2 tickets and exit")
     parser.add_argument("--show-audit", action="store_true", help="Print recent PermissionGate audit decisions and exit")
+    parser.add_argument("--config", help="Path to nanobot/jarvis JSON config file")
+    parser.add_argument("--serve-brain", action="store_true", help="Run full AgentLoop Brain + ESP32 bridge daemon")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--workspace", default="./workspace")
@@ -95,8 +170,17 @@ def main() -> None:
         print(json.dumps(PermissionGate(ws / "jarvis_state.db").list_audit(limit=25), indent=2))
         return
 
+    cfg_path = Path(args.config) if args.config else None
     try:
-        asyncio.run(_serve_bridge(args.host, args.port, Path(args.workspace)))
+        asyncio.run(
+            _serve_bridge(
+                args.host,
+                args.port,
+                ws,
+                config_path=cfg_path,
+                serve_brain=bool(args.serve_brain),
+            )
+        )
     except KeyboardInterrupt:
         print("\nStopped.")
 

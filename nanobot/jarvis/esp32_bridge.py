@@ -5,6 +5,9 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import os
+import platform
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -78,14 +81,35 @@ def pcm16_to_wav_bytes(pcm_bytes: bytes, *, sample_rate: int = 16000, channels: 
 
 
 async def default_local_tts(text: str) -> bytes | None:
-    """Synthesize lightweight 16kHz mono PCM WAV reply via macOS say + ffmpeg when available."""
+    """Synthesize lightweight 16kHz mono PCM WAV reply on macOS or Windows when available."""
+    clean = (text or "").strip()[:500]
+    if not clean:
+        return None
+
+    sys_name = platform.system()
+    if sys_name == "Windows":
+        def _win_synth() -> bytes | None:
+            with tempfile.TemporaryDirectory(prefix="jarvis_esp32_tts_") as td:
+                wav = Path(td) / "reply.wav"
+                ps = (
+                    "Add-Type -AssemblyName System.Speech; "
+                    "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                    "$fmt = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono); "
+                    "$s.SetOutputToWaveFile($env:NANOBOT_TTS_WAV, $fmt); "
+                    "$s.Speak($env:NANOBOT_TTS_TEXT); "
+                    "$s.Dispose()"
+                )
+                env = os.environ.copy()
+                env["NANOBOT_TTS_WAV"] = str(wav)
+                env["NANOBOT_TTS_TEXT"] = clean
+                subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, check=False, timeout=20, env=env)
+                return wav.read_bytes() if wav.exists() and wav.stat().st_size > 44 else None
+
+        return await asyncio.to_thread(_win_synth)
+
     say_bin = shutil.which("say") or "/usr/bin/say"
     ffmpeg_bin = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
     if not (Path(say_bin).exists() and Path(ffmpeg_bin).exists()):
-        return None
-
-    clean = (text or "").strip()[:500]
-    if not clean:
         return None
 
     def _synth() -> bytes | None:
@@ -105,6 +129,35 @@ async def default_local_tts(text: str) -> bytes | None:
             return wav.read_bytes() if wav.exists() else None
 
     return await asyncio.to_thread(_synth)
+
+
+async def default_local_stt(wav_path: Path) -> str:
+    """Offline STT hook using JARVIS_STT_CMD, whisper-cli, or openai-whisper if installed."""
+    custom_cmd = os.getenv("JARVIS_STT_CMD", "").strip()
+    if custom_cmd:
+        def _run_custom() -> str:
+            parts = [*shlex.split(custom_cmd), str(wav_path)]
+            proc = subprocess.run(parts, capture_output=True, text=True, check=False, timeout=30)
+            return proc.stdout.strip() if proc.returncode == 0 else ""
+
+        return await asyncio.to_thread(_run_custom)
+
+    whisper_cli = shutil.which("whisper-cli")
+    model_path = os.getenv("JARVIS_WHISPER_MODEL", "").strip()
+    if whisper_cli and model_path and Path(model_path).is_file():
+        def _run_cpp() -> str:
+            proc = subprocess.run(
+                [whisper_cli, "-m", model_path, "-f", str(wav_path), "--no-timestamps", "-nt"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+            return proc.stdout.strip() if proc.returncode == 0 else ""
+
+        return await asyncio.to_thread(_run_cpp)
+
+    return ""
 
 
 class ESP32VoiceBridge:
