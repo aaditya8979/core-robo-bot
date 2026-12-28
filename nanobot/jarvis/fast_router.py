@@ -144,3 +144,8 @@ def classify_intent_category(user_text: str) -> str:
     if any(k in low for k in ("meet.google.com", "zoom.us", "teams.microsoft.com", "attend my", "join meet")):
         return "cat3_autonomous_worker"
     return "cat2_multi_step"
+
+
+def list_supported_fast_apps() -> list[str]:
+    """Return sorted canonical app names directly handled by Category 1 fast-path."""
+    return sorted({target for _, _, target in _APP_PATTERNS})
