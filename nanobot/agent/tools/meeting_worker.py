@@ -64,6 +64,7 @@ class MeetingWorkerTool(Tool):
                 "scheduled_time": {"type": "string", "description": "ISO time or 'now'."},
                 "deliver_to": {"type": "string", "description": "Target channel/destination (phone/email/telegram)."},
                 "job_id": {"type": "string", "description": "Existing job_id when action='status' or 'cancel'."},
+                "active_only": {"type": "boolean", "description": "When action='list', return only scheduled/running jobs."},
                 "ticket_id": {"type": "string", "description": "Approved PermissionGate ticket_id for scheduling."},
             },
             "required": ["action"],
@@ -72,7 +73,8 @@ class MeetingWorkerTool(Tool):
     async def execute(self, **kwargs: Any) -> Any:
         action = str(kwargs.get("action") or "list").strip().lower()
         if action == "list":
-            return json.dumps({"jobs": self.queue.list_jobs()}, ensure_ascii=False)
+            jobs = self.queue.list_active_jobs() if kwargs.get("active_only") else self.queue.list_jobs()
+            return json.dumps({"jobs": jobs}, ensure_ascii=False)
         if action == "stats":
             return json.dumps(self.queue.stats(), ensure_ascii=False)
         if action == "cancel":
