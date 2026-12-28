@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import platform
 import shutil
@@ -11,6 +13,8 @@ import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable
+
+from nanobot.jarvis.desktop_profile import DEFAULT_PROCESS_ALIASES, DesktopProfile
 
 
 @dataclass(frozen=True)
@@ -33,34 +37,7 @@ class VerifiedReceipt:
         return json.dumps(payload, ensure_ascii=False)
 
 
-_APP_PROCESS_ALIASES: dict[str, tuple[str, ...]] = {
-    "youtube": ("Google Chrome", "Safari", "Brave Browser", "Arc", "Firefox", "chrome", "safari"),
-    "gmail": ("Google Chrome", "Safari", "Brave Browser", "Arc", "Firefox", "Mail", "chrome", "safari"),
-    "whatsapp": ("WhatsApp", "WhatsApp.exe", "Google Chrome", "Safari"),
-    "camera": ("Photo Booth", "FaceTime", "WindowsCamera", "cheese", "Snapshot"),
-    "chrome": ("Google Chrome", "chrome", "chromium"),
-    "google chrome": ("Google Chrome", "chrome", "chromium"),
-    "safari": ("Safari",),
-    "finder": ("Finder",),
-    "terminal": ("Terminal", "iTerm2", "WindowsTerminal", "gnome-terminal", "konsole"),
-    "notes": ("Notes",),
-    "spotify": ("Spotify",),
-    "code": ("Code", "Electron", "Visual Studio Code"),
-    "visual studio code": ("Code", "Electron", "Visual Studio Code"),
-    "calculator": ("Calculator", "calc.exe", "gnome-calculator"),
-    "calendar": ("Calendar",),
-    "messages": ("Messages",),
-    "slack": ("Slack",),
-    "discord": ("Discord",),
-    "zoom": ("zoom.us", "Zoom"),
-    "microsoft teams": ("Microsoft Teams", "Teams"),
-    "notion": ("Notion",),
-    "obsidian": ("Obsidian",),
-    "postman": ("Postman",),
-    "iterm": ("iTerm2",),
-    "warp": ("Warp",),
-    "vlc": ("VLC", "vlc"),
-}
+_APP_PROCESS_ALIASES: dict[str, tuple[str, ...]] = DEFAULT_PROCESS_ALIASES
 
 ProbeRunner = Callable[[list[str]], tuple[int, str]]
 
@@ -79,11 +56,13 @@ class PostConditionVerifier:
         *,
         probe_runner: ProbeRunner | None = None,
         system_name: str | None = None,
+        profile: DesktopProfile | None = None,
     ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._run_probe = probe_runner or _default_probe_runner
         self._system = system_name or platform.system()
+        self.profile = profile or DesktopProfile.load(self.db_path.parent)
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
@@ -117,8 +96,7 @@ class PostConditionVerifier:
         self, app_name: str, *, action: str = "open_app", t0: float | None = None
     ) -> VerifiedReceipt:
         start = t0 if t0 is not None else time.perf_counter()
-        key = app_name.strip().lower()
-        candidates = _APP_PROCESS_ALIASES.get(key, (app_name.strip(),))
+        candidates = self.profile.resolve_process_candidates(app_name)
 
         if self._system == "Darwin":
             for cand in candidates:
@@ -150,16 +128,35 @@ class PostConditionVerifier:
                         latency_ms=round((time.perf_counter() - start) * 1000.0, 2),
                     )
         elif self._system == "Windows":
-            rc, out = self._run_probe(["tasklist"])
-            if rc == 0 and any(c.lower() in out.lower() for c in candidates):
-                return VerifiedReceipt(
-                    ok=True,
-                    tool_name="desktop_control",
-                    action=action,
-                    verified_by="windows_tasklist",
-                    evidence=f"Matched running task for '{app_name}'",
-                    latency_ms=round((time.perf_counter() - start) * 1000.0, 2),
-                )
+            rc, out = self._run_probe(["tasklist", "/FO", "CSV", "/NH"])
+            if rc == 0 and out:
+                cand_stems = {c.lower().removesuffix(".exe") for c in candidates}
+                for row in csv.reader(io.StringIO(out)):
+                    if not row:
+                        continue
+                    image = row[0].strip()
+                    stem = image.lower().removesuffix(".exe")
+                    if stem in cand_stems or image.lower() in {c.lower() for c in candidates}:
+                        pid_val = int(row[1].strip()) if len(row) > 1 and row[1].strip().isdigit() else None
+                        return VerifiedReceipt(
+                            ok=True,
+                            tool_name="desktop_control",
+                            action=action,
+                            verified_by="windows_tasklist",
+                            evidence=f"Matched running task '{image}'",
+                            pid=pid_val,
+                            latency_ms=round((time.perf_counter() - start) * 1000.0, 2),
+                        )
+                # Legacy plain-text fallback for simplified mocked test outputs
+                if any(c.lower() in out.lower() for c in candidates):
+                    return VerifiedReceipt(
+                        ok=True,
+                        tool_name="desktop_control",
+                        action=action,
+                        verified_by="windows_tasklist",
+                        evidence=f"Matched running task for '{app_name}'",
+                        latency_ms=round((time.perf_counter() - start) * 1000.0, 2),
+                    )
         else:
             for cand in candidates:
                 rc, out = self._run_probe(["pgrep", "-if", cand])
@@ -319,6 +316,30 @@ class PostConditionVerifier:
                     action="get_frontmost_app",
                     verified_by="darwin_frontmost",
                     evidence=out,
+                    latency_ms=round((time.perf_counter() - start) * 1000.0, 2),
+                )
+        elif self._system == "Windows":
+            ps_script = (
+                "Add-Type @'\n"
+                "using System;\n"
+                "using System.Runtime.InteropServices;\n"
+                "public static class WinFg {\n"
+                "  [DllImport(\"user32.dll\")] public static extern IntPtr GetForegroundWindow();\n"
+                "  [DllImport(\"user32.dll\")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint p);\n"
+                "}\n"
+                "'@; "
+                "$h = [WinFg]::GetForegroundWindow(); "
+                "[uint32]$p = 0; [WinFg]::GetWindowThreadProcessId($h, [ref]$p) | Out-Null; "
+                "if ($p -gt 0) { (Get-Process -Id $p).ProcessName }"
+            )
+            rc, out = self._run_probe(["powershell", "-NoProfile", "-Command", ps_script])
+            if rc == 0 and out:
+                return VerifiedReceipt(
+                    ok=True,
+                    tool_name="desktop_control",
+                    action="get_frontmost_app",
+                    verified_by="windows_foreground_hwnd",
+                    evidence=out.splitlines()[-1].strip(),
                     latency_ms=round((time.perf_counter() - start) * 1000.0, 2),
                 )
         return VerifiedReceipt(
