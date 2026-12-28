@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Iterable
+
+if TYPE_CHECKING:
+    from nanobot.jarvis.desktop_profile import DesktopProfile
 
 
 @dataclass(frozen=True)
@@ -34,6 +38,11 @@ _APP_PATTERNS: tuple[tuple[re.Pattern[str], str, str], ...] = (
     (re.compile(rf"\b{_OPEN_VERBS}\s+terminal\b|\bterminal\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Terminal"),
     (re.compile(rf"\b{_OPEN_VERBS}\s+calendar\b|\bcalendar\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Calendar"),
     (re.compile(rf"\b{_OPEN_VERBS}\s+calculator\b|\bcalculator\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Calculator"),
+    (re.compile(rf"\b{_OPEN_VERBS}\s+(?:edge|microsoft\s+edge)\b|\b(?:edge|microsoft\s+edge)\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Edge"),
+    (re.compile(rf"\b{_OPEN_VERBS}\s+(?:explorer|files)\b|\b(?:explorer|files)\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Explorer"),
+    (re.compile(rf"\b{_OPEN_VERBS}\s+notepad\b|\bnotepad\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Notepad"),
+    (re.compile(rf"\b{_OPEN_VERBS}\s+powershell\b|\bpowershell\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "PowerShell"),
+    (re.compile(rf"\b{_OPEN_VERBS}\s+settings\b|\bsettings\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Settings"),
 )
 
 _MULTI_STEP_HINTS = re.compile(
@@ -56,14 +65,36 @@ def _normalize_fast_query(user_text: str) -> str:
     return cleaned
 
 
-def match_fast_path(user_text: str) -> FastPathCommand | None:
+def match_fast_path(
+    user_text: str,
+    *,
+    profile: DesktopProfile | None = None,
+) -> FastPathCommand | None:
     """Catch obvious single-step Category 1 commands in <10ms without waking the LLM."""
+    if profile is not None and not profile.fast_path_enabled:
+        return None
     text = _normalize_fast_query(user_text)
     if not text or len(text) > 120:
         return None
     # Any multi-step conjunction routes straight to LLM / Category 2 planner
     if _MULTI_STEP_HINTS.search(text):
         return None
+
+    if profile is not None and profile.extra_fast_paths:
+        for rule in profile.extra_fast_paths:
+            pat_raw = str(rule.get("pattern") or "").strip()
+            if not pat_raw:
+                continue
+            try:
+                if re.search(pat_raw, text, re.IGNORECASE):
+                    return FastPathCommand(
+                        tool_name=str(rule.get("tool_name") or "desktop_control"),
+                        args=dict(rule.get("args") or {}),
+                        category="cat1",
+                        matched_rule=str(rule.get("rule") or f"custom:{pat_raw}"),
+                    )
+            except re.error:
+                continue
 
     url_match = _URL_OPEN_RE.match(text)
     if url_match:
@@ -101,8 +132,13 @@ def match_fast_path(user_text: str) -> FastPathCommand | None:
     return None
 
 
-def select_top_k_tool_names(user_text: str, *, max_tools: int = 6) -> list[str]:
-    """Select only the minimal 4-6 relevant tools per turn to protect 3B-7B KV cache."""
+def select_top_k_tool_names(
+    user_text: str,
+    *,
+    max_tools: int = 8,
+    extra_tools: Iterable[str] | None = None,
+) -> list[str]:
+    """Select only the minimal 4-8 relevant tools per turn to protect 3B-7B KV cache."""
     low = (user_text or "").lower()
     selected: list[str] = []
 
@@ -110,23 +146,32 @@ def select_top_k_tool_names(user_text: str, *, max_tools: int = 6) -> list[str]:
         if name not in selected and len(selected) < max_tools:
             selected.append(name)
 
-    if any(k in low for k in ("meet", "zoom", "teams", "call", "attend", "notes")):
+    for tool_name in extra_tools or ():
+        if str(tool_name).strip():
+            add(str(tool_name).strip())
+
+    if any(k in low for k in ("meet", "zoom", "teams", "call", "attend", "notes", "schedule", "remind")):
         add("meeting_worker")
         add("cron")
-    if any(k in low for k in ("mail", "gmail", "inbox", "reply", "whatsapp", "message", "text", "bhej", "msg")):
+    if any(k in low for k in ("mail", "gmail", "email", "inbox", "padh", "reply", "whatsapp", "message", "text", "bhej", "msg")):
         add("message")
         add("desktop_control")
         add("permission_confirm")
-    if any(k in low for k in ("open", "launch", "youtube", "camera", "type", "likh", "volume", "mute", "screenshot", "khol")):
+    if any(k in low for k in ("confirm", "approve", "reject", "ticket", "cancel", "pending")):
+        add("permission_confirm")
+    if any(k in low for k in ("open", "launch", "focus", "youtube", "camera", "edge", "chrome", "type", "likh", "volume", "mute", "screenshot", "khol", "window")):
         add("desktop_control")
-    if any(k in low for k in ("search", "google", "website", "url", "browse")):
-        add("web_search")
-        add("web_fetch")
-    if any(k in low for k in ("file", "read", "grep", "code", "workspace", "log", "folder")):
+    if any(k in low for k in ("file", "read", "write", "edit", "patch", "grep", "code", "workspace", "log", "folder")):
         add("read_file")
         add("grep")
         add("find_files")
-    if any(k in low for k in ("shell", "command", "script", "process", "terminal", "status")):
+        add("write_file")
+        add("edit_file")
+        add("list_dir")
+    if any(k in low for k in ("search", "google", "website", "url", "browse", "link", "http")):
+        add("web_search")
+        add("web_fetch")
+    if any(k in low for k in ("shell", "command", "script", "process", "terminal", "status", "powershell")):
         add("exec")
         add("list_exec_sessions")
 

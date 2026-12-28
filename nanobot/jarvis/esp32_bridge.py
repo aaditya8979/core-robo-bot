@@ -20,6 +20,7 @@ from websockets.asyncio.server import Server, ServerConnection, serve
 
 from nanobot.bus.events import InboundMessage
 from nanobot.bus.queue import MessageBus
+from nanobot.jarvis.desktop_profile import DesktopProfile
 from nanobot.jarvis.fast_router import match_fast_path
 from nanobot.security.permission_gate import PermissionGate
 
@@ -117,12 +118,19 @@ class ESP32VoiceBridge:
         transcribe_fn: TranscriptionsFn | None = None,
         tts_fn: SynthesizerFn | None = None,
         config: ESP32BridgeConfig | None = None,
+        profile: DesktopProfile | None = None,
     ) -> None:
         self.bus = bus
         self.permission_gate = permission_gate
         self.transcribe_fn = transcribe_fn
         self.tts_fn = tts_fn or default_local_tts
         self.config = config or ESP32BridgeConfig()
+        if profile is not None:
+            self.profile = profile
+        elif permission_gate is not None:
+            self.profile = DesktopProfile.load(permission_gate.db_path.parent)
+        else:
+            self.profile = DesktopProfile()
         self._buffers: dict[str, bytearray] = defaultdict(bytearray)
         self._devices: dict[str, ServerConnection] = {}
         self._server: Server | None = None
@@ -290,7 +298,7 @@ class ESP32VoiceBridge:
         return transcript
 
     async def _publish_transcript(self, device_id: str, transcript: str) -> str | None:
-        fast = match_fast_path(transcript)
+        fast = match_fast_path(transcript, profile=self.profile)
         meta: dict[str, Any] = {
             "voice_device_id": device_id,
             "is_voice_command": True,
