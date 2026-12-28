@@ -181,7 +181,7 @@ class DesktopControlTool(Tool):
                     return self.verifier.verify_command_receipt(
                         tool_name=self.name, action=action, return_code=rc, stdout_text=out
                     )
-            return self.verifier.verify_app_running(target)
+            return self.verifier.verify_app_running(target, action=action)
 
         if action == "open_url":
             rc, out = self._open_url_cmd(target)
