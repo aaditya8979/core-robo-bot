@@ -53,7 +53,8 @@ class PermissionConfirmTool(Tool):
     async def execute(self, **kwargs: Any) -> Any:
         action = str(kwargs.get("action") or "list").strip().lower()
         if action == "list":
-            return json.dumps({"pending": self.permission_gate.list_pending()}, ensure_ascii=False)
+            pending = self.permission_gate.list_pending()
+            return json.dumps({"count": len(pending), "pending": pending}, ensure_ascii=False)
 
         if self._req_ctx is not None:
             if self._req_ctx.channel == "system" or self._req_ctx.metadata.get(BACKGROUND_CHECK_META):
