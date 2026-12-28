@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from nanobot.execution.verifier import PostConditionVerifier, VerifiedReceipt
+from nanobot.execution.verifier import _APP_PROCESS_ALIASES, PostConditionVerifier, VerifiedReceipt
 
 
 def test_verified_receipt_truncates_oversized_evidence() -> None:
@@ -40,4 +40,19 @@ def test_verifier_summary_stats_and_recent_queries(tmp_path: Path) -> None:
     assert stats["passed"] == 1
     assert stats["failed"] == 1
     assert stats["top_errors"] == {"NON_ZERO_EXIT": 1}
+
+
+def test_verify_url_syntax_and_process_aliases(tmp_path: Path) -> None:
+    verifier = PostConditionVerifier(tmp_path / "jarvis.db")
+    ok_res = verifier.verify_url_syntax("https://github.com/aaditya8979/core-robo-bot")
+    assert ok_res.ok is True
+    assert ok_res.evidence == "https://github.com"
+
+    bad_res = verifier.verify_url_syntax("javascript:alert(1)")
+    assert bad_res.ok is False
+    assert bad_res.error_code == "INVALID_URL_SCHEME"
+
+    assert "Slack" in _APP_PROCESS_ALIASES["slack"]
+    assert "VLC" in _APP_PROCESS_ALIASES["vlc"]
+
 
