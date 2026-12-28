@@ -1,0 +1,92 @@
+"""Zero-LLM sub-10ms Category 1 fast-path router and Top-K tool selector for 3B-7B efficiency."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class FastPathCommand:
+    tool_name: str
+    args: dict[str, object]
+    category: str
+    matched_rule: str
+
+
+_OPEN_VERBS = r"(?:open|launch|start|kholo|khol|chalu\s+karo|chalao|run)"
+
+_APP_PATTERNS: tuple[tuple[re.Pattern[str], str, str], ...] = (
+    (re.compile(rf"\b{_OPEN_VERBS}\s+(?:youtube|yt)\b|\b(?:youtube|yt)\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "YouTube"),
+    (re.compile(rf"\b{_OPEN_VERBS}\s+camera\b|\bcamera\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Camera"),
+    (re.compile(rf"\b{_OPEN_VERBS}\s+whatsapp\b|\bwhatsapp\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "WhatsApp"),
+    (re.compile(rf"\b{_OPEN_VERBS}\s+gmail\b|\bgmail\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Gmail"),
+    (re.compile(rf"\b{_OPEN_VERBS}\s+(?:chrome|browser)\b|\b(?:chrome|browser)\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Google Chrome"),
+    (re.compile(rf"\b{_OPEN_VERBS}\s+safari\b|\bsafari\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Safari"),
+    (re.compile(rf"\b{_OPEN_VERBS}\s+spotify\b|\bspotify\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Spotify"),
+    (re.compile(rf"\b{_OPEN_VERBS}\s+notes\b|\bnotes\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Notes"),
+    (re.compile(rf"\b{_OPEN_VERBS}\s+(?:vscode|vs\s*code)\b", re.IGNORECASE), "open_app", "Visual Studio Code"),
+)
+
+_MULTI_STEP_HINTS = re.compile(
+    r"\b(?:and|aur|fir|phir|then|reply|draft|send|bhej|likh|check|padh|important|meet|attend|notes|summary)\b",
+    re.IGNORECASE,
+)
+
+
+def match_fast_path(user_text: str) -> FastPathCommand | None:
+    """Catch obvious single-step Category 1 commands in <10ms without waking the LLM."""
+    text = (user_text or "").strip()
+    if not text or len(text) > 80:
+        return None
+    # Any multi-step conjunction routes straight to LLM / Category 2 planner
+    if _MULTI_STEP_HINTS.search(text):
+        return None
+
+    low = text.lower()
+    if re.search(r"\b(?:mute|awaz\s+band)\b", low):
+        return FastPathCommand("desktop_control", {"action": "mute"}, "cat1", "mute")
+    if re.search(r"\b(?:volume\s+up|awaz\s+badhao)\b", low):
+        return FastPathCommand("desktop_control", {"action": "volume_up"}, "cat1", "volume_up")
+    if re.search(r"\b(?:volume\s+down|awaz\s+kam)\b", low):
+        return FastPathCommand("desktop_control", {"action": "volume_down"}, "cat1", "volume_down")
+    if re.search(r"\b(?:take\s+a?\s*screenshot|screenshot\s+lo)\b", low):
+        return FastPathCommand("desktop_control", {"action": "screenshot"}, "cat1", "screenshot")
+
+    for pattern, action, target in _APP_PATTERNS:
+        if pattern.search(text):
+            return FastPathCommand(
+                tool_name="desktop_control",
+                args={"action": action, "target": target},
+                category="cat1",
+                matched_rule=f"{action}:{target}",
+            )
+    return None
+
+
+def select_top_k_tool_names(user_text: str, *, max_tools: int = 6) -> list[str]:
+    """Select only the minimal 4-6 relevant tools per turn to protect 3B-7B KV cache."""
+    low = (user_text or "").lower()
+    selected: list[str] = []
+
+    def add(name: str) -> None:
+        if name not in selected and len(selected) < max_tools:
+            selected.append(name)
+
+    if any(k in low for k in ("meet", "zoom", "teams", "call", "attend", "notes")):
+        add("meeting_worker")
+        add("cron")
+    if any(k in low for k in ("mail", "gmail", "inbox", "reply", "whatsapp", "message", "text", "bhej", "msg")):
+        add("message")
+        add("desktop_control")
+        add("permission_confirm")
+    if any(k in low for k in ("open", "launch", "youtube", "camera", "type", "likh", "volume", "mute", "screenshot", "khol")):
+        add("desktop_control")
+    if any(k in low for k in ("search", "google", "website", "url", "browse")):
+        add("web_search")
+        add("web_fetch")
+
+    for fallback in ("desktop_control", "message", "permission_confirm", "read_file", "web_search", "meeting_worker"):
+        add(fallback)
+
+    return selected[:max_tools]
