@@ -232,3 +232,17 @@ def test_dual_llm_config_validates_cleanly(tmp_path: Path) -> None:
 
     out_path = write_jarvis_config(tmp_path / "config.jarvis.json", workspace=str(tmp_path))
     assert out_path.is_file()
+
+
+def test_desktop_focus_window_preserves_action_in_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool = DesktopControlTool(workspace=tmp_path)
+    monkeypatch.setattr(tool, "_open_app_cmd", lambda target: (0, f"focused {target}"))
+    monkeypatch.setattr(tool.verifier, "_run_probe", lambda cmd, timeout_s=4.0: (0, "4321"))
+
+    receipt_json = asyncio.run(tool.execute(action="focus_window", target="Finder"))
+    payload = json.loads(receipt_json)
+    assert payload["ok"] is True
+    assert payload["action"] == "focus_window"
+    assert payload["pid"] == 4321
