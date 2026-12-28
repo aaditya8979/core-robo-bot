@@ -150,3 +150,12 @@ class MeetingWorkerQueue:
                 (status, summary, job_id.strip()),
             )
             return cur.rowcount > 0
+
+    def cancel_job(self, job_id: str, *, reason: str = "Cancelled by user") -> bool:
+        """Mark a pending or running meeting worker job as cancelled."""
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE meeting_jobs SET status = 'cancelled', summary = ? WHERE job_id = ? AND status IN ('scheduled', 'running')",
+                (reason, job_id.strip()),
+            )
+            return cur.rowcount > 0
