@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 
+from nanobot.config.schema import Config
 from nanobot.execution.verifier import PostConditionVerifier
 from nanobot.jarvis.dual_llm_config import build_jarvis_config_dict, context_budget_report
 from scripts.export_failure_traces import export_failures_to_jsonl
@@ -39,4 +42,30 @@ def test_export_failures_deduplication_and_dpo_pairs(tmp_path: Path) -> None:
     out_raw = tmp_path / "raw.jsonl"
     n_raw = export_failures_to_jsonl(db, out_raw, trace_format="conversations", deduplicate=False)
     assert n_raw == 2
+
+
+def test_run_jarvis_core_cli_diagnostics_and_example_config(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    example_cfg = json.loads((repo_root / "config.jarvis.example.json").read_text(encoding="utf-8"))
+    validated = Config.model_validate(example_cfg)
+    assert validated.agents.defaults.provider == "vllm"
+
+    ws = tmp_path / "ws"
+    res_stats = subprocess.run(
+        [sys.executable, str(repo_root / "scripts" / "run_jarvis_core.py"), "--workspace", str(ws), "--stats"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    stats_payload = json.loads(res_stats.stdout)
+    assert stats_payload["pending_tickets"] == 0
+
+    res_audit = subprocess.run(
+        [sys.executable, str(repo_root / "scripts" / "run_jarvis_core.py"), "--workspace", str(ws), "--show-audit"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(res_audit.stdout) == []
+
 
