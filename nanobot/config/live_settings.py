@@ -16,6 +16,10 @@ class SettingsSnapshot:
     tool_hint_max_length: int
     dream_model_preset: str | None
     restart_mode: str
+    fast_path_desktop: bool = False
+    top_k_tool_filtering: bool = False
+    top_k_max_tools: int = 8
+    compact_system_prompt: bool = False
 
 
 _FIELDS = {
@@ -25,6 +29,10 @@ _FIELDS = {
     "agents.defaults.session_ttl_minutes": "session_ttl_minutes",
     "agents.defaults.tool_hint_max_length": "tool_hint_max_length",
     "agents.defaults.dream.model_override": "dream_model_preset",
+    "agents.defaults.fast_path_desktop": "fast_path_desktop",
+    "agents.defaults.top_k_tool_filtering": "top_k_tool_filtering",
+    "agents.defaults.top_k_max_tools": "top_k_max_tools",
+    "agents.defaults.compact_system_prompt": "compact_system_prompt",
     "gateway.restart_mode": "restart_mode",
 }
 
@@ -44,6 +52,10 @@ class SettingsStore:
             tool_hint_max_length=settings.tool_hint_max_length,
             dream_model_preset=settings.dream.model_override,
             restart_mode=restart_mode,
+            fast_path_desktop=settings.fast_path_desktop,
+            top_k_tool_filtering=settings.top_k_tool_filtering,
+            top_k_max_tools=settings.top_k_max_tools,
+            compact_system_prompt=settings.compact_system_prompt,
         ))
 
     @property

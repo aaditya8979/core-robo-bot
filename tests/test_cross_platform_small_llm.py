@@ -14,6 +14,7 @@ from nanobot.agent.tools.permission_confirm import PermissionConfirmTool
 from nanobot.agent.tools.registry import ToolRegistry
 from nanobot.bus.events import InboundMessage
 from nanobot.bus.queue import MessageBus
+from nanobot.config.live_settings import SettingsStore
 from nanobot.config.schema import AgentDefaults
 from nanobot.execution.verifier import PostConditionVerifier
 from nanobot.jarvis.desktop_profile import DesktopProfile, write_default_desktop_profile
@@ -151,6 +152,7 @@ def test_agent_loop_fast_path_and_top_k_schema_pruning(tmp_path: Path) -> None:
             super().__init__(provider_name="counting-test")
             self.calls = 0
             self.seen_tool_counts: list[int] = []
+            self.seen_system_chars: list[int] = []
 
         def get_default_model(self) -> str:
             return "test-small-qwen"
@@ -167,20 +169,23 @@ def test_agent_loop_fast_path_and_top_k_schema_pruning(tmp_path: Path) -> None:
         ) -> LLMResponse:
             self.calls += 1
             self.seen_tool_counts.append(len(tools or []))
+            sys_content = messages[0].get("content", "") if messages else ""
+            self.seen_system_chars.append(len(str(sys_content)))
             return LLMResponse(content="Done cleanly.", tool_calls=[], finish_reason="stop")
 
     async def _run() -> None:
         bus = MessageBus()
         provider = _CountingProvider()
         loop = make_agent_loop(bus=bus, provider=provider, workspace=tmp_path)
-        updated = AgentDefaults(
+        cfg = AgentDefaults(
             workspace=str(tmp_path),
             fast_path_desktop=True,
             top_k_tool_filtering=True,
             top_k_max_tools=6,
+            compact_system_prompt=True,
             idle_compact_check_interval_seconds=0,
         )
-        loop.settings_store._current = updated
+        loop.settings_store = SettingsStore.from_defaults(cfg)
 
         # Replace desktop_control with deterministic mock-launched tool so no real OS GUI pops open
         gate = PermissionGate(tmp_path / "jarvis_state.db")
@@ -215,5 +220,6 @@ def test_agent_loop_fast_path_and_top_k_schema_pruning(tmp_path: Path) -> None:
         assert out_cat2 is not None and "Done cleanly." in out_cat2.content
         assert provider.calls == 1
         assert provider.seen_tool_counts == [6]
+        assert provider.seen_system_chars[0] < 2500
 
     asyncio.run(_run())
