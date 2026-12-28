@@ -61,7 +61,11 @@ def test_esp32_status_list_tickets_and_cancel_frames(tmp_path: Path) -> None:
         tickets = await bridge.handle_text_frame("esp-1", json.dumps({"type": "list_tickets"}))
         assert tickets["type"] == "tickets" and tickets["count"] == 1
         assert bridge.connected_device_ids() == []
+        health = bridge.bridge_health()
+        assert health["listening"] is False
+        assert health["sample_rate"] == 16000
 
     asyncio.run(_run())
+
 
 
