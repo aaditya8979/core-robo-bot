@@ -72,3 +72,21 @@ def test_ticket_lifecycle_audit_purge_and_arg_binding(tmp_path: Path) -> None:
     assert len(gate.list_audit(status_filter="allowed")) >= 1
 
 
+def test_revoke_ticket_blocks_consumption(tmp_path: Path) -> None:
+    gate = PermissionGate(tmp_path / "gate.db")
+    req = gate.evaluate(tool_name="meeting_worker", args={"action": "schedule", "meet_url": "https://meet.google.com/a-b-c"})
+    tid = req.ticket_id
+    assert tid is not None
+    assert gate.resolve_ticket(tid, verifier_source="esp32_button", approved=True) is True
+    assert gate.revoke_ticket(tid, reason="user_cancelled") is True
+
+    after = gate.evaluate(
+        tool_name="meeting_worker",
+        args={"action": "schedule", "meet_url": "https://meet.google.com/a-b-c"},
+        ticket_id=tid,
+    )
+    assert after.status is GateStatus.REQUIRES_CONFIRMATION
+    assert after.ticket_id != tid
+
+
+
