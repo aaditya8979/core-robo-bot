@@ -252,3 +252,23 @@ class PostConditionVerifier:
                 (limit,),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def list_recent(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        """Return the most recent execution receipts (both pass and fail)."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT ts, user_prompt, tool_name, action, args_json, ok,
+                       verified_by, evidence, pid, latency_ms, error_code, error_message
+                FROM execution_receipts
+                ORDER BY ts DESC
+                LIMIT ?
+                """,
+                (max(1, limit),),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_last_receipt(self) -> dict[str, Any] | None:
+        """Return the latest recorded execution receipt, if any."""
+        recent = self.list_recent(limit=1)
+        return recent[0] if recent else None
