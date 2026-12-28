@@ -149,6 +149,16 @@ class ESP32VoiceBridge:
         """Return total buffered audio bytes across connected devices."""
         return sum(len(buf) for buf in self._buffers.values())
 
+    def bridge_health(self) -> dict[str, Any]:
+        """Return structured runtime health metrics for monitoring."""
+        return {
+            "listening": self._server is not None,
+            "connected_devices": len(self._devices),
+            "buffered_bytes": self.pending_buffer_bytes(),
+            "sample_rate": self.config.sample_rate,
+            "channels": self.config.channels,
+        }
+
     async def send_reply(self, device_id: str, text: str, *, ticket_id: str | None = None) -> bool:
         ws = self._devices.get(device_id)
         if ws is None:
