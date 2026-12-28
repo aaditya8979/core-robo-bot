@@ -73,6 +73,8 @@ ALLOWED_SYSTEM_ACTIONS: frozenset[str] = frozenset({
     "volume_down",
     "mute",
     "screenshot",
+    "check_app_running",
+    "get_frontmost_app",
 })
 
 BLOCKED_SHELL_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -171,6 +173,8 @@ class PermissionGate:
             action = str(params.get("action") or "").strip().lower()
             if action not in ALLOWED_SYSTEM_ACTIONS:
                 return RiskTier.TIER_3_HARD_DENY, f"Unsupported desktop_control action: {action!r}"
+            if action in ("check_app_running", "get_frontmost_app", "screenshot"):
+                return RiskTier.TIER_0_READ, None
             if action == "open_app":
                 app = str(params.get("target") or "").strip().lower()
                 if app not in ALLOWED_APPS:
@@ -362,3 +366,29 @@ class PermissionGate:
                 """,
                 (time.time(), tool_name, tier.value, status.value, reason, channel, chat_id, ticket_id),
             )
+
+    def list_audit(self, *, limit: int = 25, status_filter: str | None = None) -> list[dict[str, Any]]:
+        """Return recent permission audit decisions, optionally filtered by GateStatus value."""
+        with self._connect() as conn:
+            if status_filter:
+                rows = conn.execute(
+                    """
+                    SELECT ts, tool_name, tier, status, reason, channel, chat_id, ticket_id
+                    FROM permission_audit
+                    WHERE status = ?
+                    ORDER BY ts DESC
+                    LIMIT ?
+                    """,
+                    (status_filter.strip().lower(), max(1, limit)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT ts, tool_name, tier, status, reason, channel, chat_id, ticket_id
+                    FROM permission_audit
+                    ORDER BY ts DESC
+                    LIMIT ?
+                    """,
+                    (max(1, limit),),
+                ).fetchall()
+        return [dict(r) for r in rows]
