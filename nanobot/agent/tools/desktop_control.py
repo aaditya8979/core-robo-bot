@@ -1,10 +1,12 @@
-"""Verified OS desktop & application control tool governed by PermissionGate + PostConditionVerifier."""
+"""Verified cross-platform OS desktop & app control tool governed by PermissionGate + PostConditionVerifier."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import os
 import platform
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -13,40 +15,41 @@ from typing import Any, Callable
 from nanobot.agent.tools.base import Tool, ToolResult
 from nanobot.agent.tools.context import RequestContext, ToolContext
 from nanobot.execution.verifier import PostConditionVerifier, VerifiedReceipt
+from nanobot.jarvis.desktop_profile import DEFAULT_APP_URLS, DEFAULT_DARWIN_APPS, DesktopProfile
 from nanobot.security.permission_gate import GateStatus, PermissionGate
 
 ExecLauncher = Callable[[list[str]], tuple[int, str]]
 
-_APP_URL_MAP: dict[str, str] = {
-    "youtube": "https://www.youtube.com",
-    "gmail": "https://mail.google.com",
-}
-
-_DARWIN_APP_NAMES: dict[str, str] = {
-    "whatsapp": "WhatsApp",
-    "camera": "Photo Booth",
-    "chrome": "Google Chrome",
-    "google chrome": "Google Chrome",
-    "safari": "Safari",
-    "finder": "Finder",
-    "terminal": "Terminal",
-    "notes": "Notes",
-    "spotify": "Spotify",
-    "code": "Visual Studio Code",
-    "visual studio code": "Visual Studio Code",
-    "calculator": "Calculator",
-    "calendar": "Calendar",
-    "messages": "Messages",
-}
+_APP_URL_MAP: dict[str, str] = DEFAULT_APP_URLS
+_DARWIN_APP_NAMES: dict[str, str] = DEFAULT_DARWIN_APPS
 
 
-def _default_launcher(cmd: list[str]) -> tuple[int, str]:
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5.0, check=False)
+def _default_launcher(cmd: list[str], *, env: dict[str, str] | None = None) -> tuple[int, str]:
+    merged_env = os.environ.copy() if env else None
+    if merged_env is not None and env:
+        merged_env.update(env)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=8.0, check=False, env=merged_env)
     return proc.returncode, (proc.stdout or proc.stderr or "").strip()
 
 
+def _escape_sendkeys(text: str) -> str:
+    """Escape .NET SendKeys special tokens so arbitrary user text cannot trigger hotkeys."""
+    special = set("+^%~()[]{}")
+    out: list[str] = []
+    for ch in text:
+        if ch == "\r":
+            continue
+        if ch == "\n":
+            out.append("{ENTER}")
+        elif ch in special:
+            out.append(f"{{{ch}}}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 class DesktopControlTool(Tool):
-    """Execute allowlisted Category 1 & guarded typing actions with independent OS verification."""
+    """Execute allowlisted Category 1 & guarded typing actions across Windows, macOS, and Linux."""
 
     _scopes = {"core"}
 
@@ -56,11 +59,14 @@ class DesktopControlTool(Tool):
 
     @classmethod
     def create(cls, ctx: ToolContext) -> Tool:
-        db_path = Path(ctx.workspace) / "jarvis_state.db"
+        ws = Path(ctx.workspace)
+        db_path = ws / "jarvis_state.db"
+        profile = DesktopProfile.load(ws)
         return cls(
-            workspace=Path(ctx.workspace),
+            workspace=ws,
             permission_gate=PermissionGate(db_path),
-            verifier=PostConditionVerifier(db_path),
+            verifier=PostConditionVerifier(db_path, profile=profile),
+            profile=profile,
         )
 
     def __init__(
@@ -71,17 +77,44 @@ class DesktopControlTool(Tool):
         verifier: PostConditionVerifier | None = None,
         launcher: ExecLauncher | None = None,
         system_name: str | None = None,
+        profile: DesktopProfile | None = None,
     ) -> None:
         db_path = workspace / "jarvis_state.db"
         self.workspace = workspace
+        self.profile = profile or DesktopProfile.load(workspace)
         self.permission_gate = permission_gate or PermissionGate(db_path)
-        self.verifier = verifier or PostConditionVerifier(db_path, system_name=system_name)
-        self._launch = launcher or _default_launcher
+        self.verifier = verifier or PostConditionVerifier(db_path, system_name=system_name, profile=self.profile)
+        self._custom_launcher = launcher
+        self._launch = launcher or (lambda cmd: _default_launcher(cmd))
         self._system = system_name or platform.system()
         self._req_ctx: RequestContext | None = None
 
     def set_context(self, ctx: RequestContext) -> None:
         self._req_ctx = ctx
+
+    def normalize_params(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Repair common 3B-7B LLM parameter-name hallucinations before JSON schema validation."""
+        out = dict(params)
+        if "target" not in out:
+            for alias in ("app", "application", "url", "text", "query", "window", "name"):
+                val = out.pop(alias, None)
+                if val is not None and str(val).strip():
+                    out["target"] = str(val).strip()
+                    break
+        if "ticket_id" not in out and "ticket" in out:
+            val = out.pop("ticket", None)
+            if val is not None:
+                out["ticket_id"] = str(val).strip()
+        if isinstance(out.get("action"), str):
+            out["action"] = out["action"].strip().lower().replace(" ", "_")
+        return out
+
+    def _run_cmd(self, cmd: list[str], *, env: dict[str, str] | None = None) -> tuple[int, str]:
+        if self._custom_launcher is not None:
+            return self._custom_launcher(cmd)
+        if self._launch is not None and env is None:
+            return self._launch(cmd)
+        return _default_launcher(cmd, env=env)
 
     @property
     def name(self) -> str:
@@ -90,9 +123,9 @@ class DesktopControlTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Execute safe local OS actions (open allowlisted apps like YouTube/WhatsApp/Gmail/Camera/Chrome, "
-            "open https URLs, volume_up/volume_down/mute, screenshot, or type_text) and return a hardware/OS "
-            "VerifiedReceipt confirming real execution."
+            "Execute safe cross-platform OS actions (open allowlisted apps like YouTube/WhatsApp/Gmail/Camera/Chrome/Edge, "
+            "open https URLs, focus_window, check_app_running, get_frontmost_app, volume_up/volume_down/mute, "
+            "screenshot, or type_text) and return a VerifiedReceipt confirming real execution."
         )
 
     @property
@@ -118,7 +151,7 @@ class DesktopControlTool(Tool):
                 },
                 "target": {
                     "type": "string",
-                    "description": "App name (open_app/focus_window), https URL (open_url), or text (type_text).",
+                    "description": "App name (open_app/focus_window/check_app_running), https URL (open_url), or text (type_text).",
                 },
                 "press_enter": {
                     "type": "boolean",
@@ -133,10 +166,11 @@ class DesktopControlTool(Tool):
         }
 
     async def execute(self, **kwargs: Any) -> Any:
-        action = str(kwargs.get("action") or "").strip().lower()
-        target = str(kwargs.get("target") or "").strip()
-        press_enter = bool(kwargs.get("press_enter", False))
-        ticket_id = kwargs.get("ticket_id")
+        norm = self.normalize_params(kwargs)
+        action = str(norm.get("action") or "").strip().lower()
+        target = str(norm.get("target") or "").strip()
+        press_enter = bool(norm.get("press_enter", False))
+        ticket_id = norm.get("ticket_id")
 
         channel = self._req_ctx.channel if self._req_ctx else "local"
         chat_id = self._req_ctx.chat_id if self._req_ctx else "default"
@@ -148,6 +182,7 @@ class DesktopControlTool(Tool):
             channel=channel,
             chat_id=chat_id,
             ticket_id=str(ticket_id) if ticket_id else None,
+            extra_allowed_apps=self.profile.extra_allowed_apps,
         )
         if decision.status is GateStatus.DENIED:
             return ToolResult.error(decision.reason, error_code="PERMISSION_DENIED")
@@ -188,14 +223,18 @@ class DesktopControlTool(Tool):
 
         if action in ("open_app", "focus_window"):
             key = target.lower()
-            if key in _APP_URL_MAP:
-                rc, out = self._open_url_cmd(_APP_URL_MAP[key])
+            app_urls = self.profile.app_urls or _APP_URL_MAP
+            if key in app_urls:
+                rc, out = self._open_url_cmd(app_urls[key])
                 if rc != 0:
                     return self.verifier.verify_command_receipt(
                         tool_name=self.name, action=action, return_code=rc, stdout_text=out
                     )
             else:
-                rc, out = self._open_app_cmd(target)
+                if action == "focus_window":
+                    rc, out = self._focus_window_cmd(target)
+                else:
+                    rc, out = self._open_app_cmd(target)
                 if rc != 0:
                     return self.verifier.verify_command_receipt(
                         tool_name=self.name, action=action, return_code=rc, stdout_text=out
@@ -218,7 +257,7 @@ class DesktopControlTool(Tool):
             shot_path = self.workspace / "screenshots" / "latest_capture.png"
             shot_path.parent.mkdir(parents=True, exist_ok=True)
             rc, out = self._screenshot_cmd(shot_path)
-            if rc == 0 and shot_path.exists():
+            if rc == 0 and shot_path.exists() and shot_path.stat().st_size > 0:
                 return VerifiedReceipt(
                     ok=True,
                     tool_name=self.name,
@@ -248,18 +287,47 @@ class DesktopControlTool(Tool):
 
     def _open_app_cmd(self, target: str) -> tuple[int, str]:
         if self._system == "Darwin":
-            app = _DARWIN_APP_NAMES.get(target.lower(), target)
-            return self._launch(["open", "-a", app])
+            app = self.profile.resolve_app_command("Darwin", target)
+            return self._run_cmd(["open", "-a", app])
         if self._system == "Windows":
-            return self._launch(["cmd", "/c", "start", "", target])
-        return self._launch(["xdg-open", target])
+            cmd_target = self.profile.resolve_app_command("Windows", target)
+            ps = "Start-Process -FilePath $env:NANOBOT_TARGET_APP -ErrorAction Stop"
+            return self._run_cmd(
+                ["powershell", "-NoProfile", "-Command", ps],
+                env={"NANOBOT_TARGET_APP": cmd_target},
+            )
+        cmd_target = self.profile.resolve_app_command("Linux", target)
+        parts = shlex.split(cmd_target)
+        return self._run_cmd(parts if parts else ["xdg-open", target])
+
+    def _focus_window_cmd(self, target: str) -> tuple[int, str]:
+        if self._system == "Darwin":
+            app = self.profile.resolve_app_command("Darwin", target)
+            return self._run_cmd(["open", "-a", app])
+        if self._system == "Windows":
+            resolved = self.profile.resolve_app_command("Windows", target)
+            ps = (
+                "$w = New-Object -ComObject WScript.Shell; "
+                "if (-not $w.AppActivate($env:NANOBOT_TARGET_APP)) { "
+                "  Start-Process -FilePath $env:NANOBOT_TARGET_CMD -ErrorAction Stop "
+                "}"
+            )
+            return self._run_cmd(
+                ["powershell", "-NoProfile", "-Command", ps],
+                env={"NANOBOT_TARGET_APP": target, "NANOBOT_TARGET_CMD": resolved},
+            )
+        return self._open_app_cmd(target)
 
     def _open_url_cmd(self, url: str) -> tuple[int, str]:
         if self._system == "Darwin":
-            return self._launch(["open", url])
+            return self._run_cmd(["open", url])
         if self._system == "Windows":
-            return self._launch(["cmd", "/c", "start", "", url])
-        return self._launch(["xdg-open", url])
+            ps = "Start-Process -FilePath $env:NANOBOT_TARGET_URL -ErrorAction Stop"
+            return self._run_cmd(
+                ["powershell", "-NoProfile", "-Command", ps],
+                env={"NANOBOT_TARGET_URL": url},
+            )
+        return self._run_cmd(["xdg-open", url])
 
     def _volume_cmd(self, action: str) -> tuple[int, str]:
         if self._system == "Darwin":
@@ -268,30 +336,69 @@ class DesktopControlTool(Tool):
                 "volume_up": "set volume output volume ((output volume of (get volume settings)) + 15)",
                 "volume_down": "set volume output volume ((output volume of (get volume settings)) - 15)",
             }[action]
-            return self._launch(["osascript", "-e", script])
+            return self._run_cmd(["osascript", "-e", script])
+        if self._system == "Windows":
+            steps = self.profile.windows_volume_steps
+            if action == "mute":
+                key_expr = "$w.SendKeys([char]173)"
+            elif action == "volume_up":
+                key_expr = f"1..{steps} | ForEach-Object {{ $w.SendKeys([char]175) }}"
+            else:
+                key_expr = f"1..{steps} | ForEach-Object {{ $w.SendKeys([char]174) }}"
+            ps = f"$w = New-Object -ComObject WScript.Shell; {key_expr}"
+            return self._run_cmd(["powershell", "-NoProfile", "-Command", ps])
         if shutil.which("pactl"):
             arg = {"mute": "toggle", "volume_up": "+10%", "volume_down": "-10%"}[action]
             flag = "set-sink-mute" if action == "mute" else "set-sink-volume"
-            return self._launch(["pactl", flag, "@DEFAULT_SINK@", arg])
+            return self._run_cmd(["pactl", flag, "@DEFAULT_SINK@", arg])
         return 1, f"Audio control CLI unavailable on {self._system}"
 
     def _screenshot_cmd(self, path: Path) -> tuple[int, str]:
         if self._system == "Darwin":
-            return self._launch(["screencapture", "-x", str(path)])
+            return self._run_cmd(["screencapture", "-x", str(path)])
+        if self._system == "Windows":
+            ps = (
+                "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; "
+                "$b = [System.Windows.Forms.SystemInformation]::VirtualScreen; "
+                "$bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height; "
+                "$g = [System.Drawing.Graphics]::FromImage($bmp); "
+                "$g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size); "
+                "$bmp.Save($env:NANOBOT_SHOT_PATH, [System.Drawing.Imaging.ImageFormat]::Png); "
+                "$g.Dispose(); $bmp.Dispose()"
+            )
+            return self._run_cmd(
+                ["powershell", "-NoProfile", "-Command", ps],
+                env={"NANOBOT_SHOT_PATH": str(path)},
+            )
         if shutil.which("gnome-screenshot"):
-            return self._launch(["gnome-screenshot", "-f", str(path)])
+            return self._run_cmd(["gnome-screenshot", "-f", str(path)])
+        if shutil.which("scrot"):
+            return self._run_cmd(["scrot", str(path)])
         return 1, f"Screenshot utility unavailable on {self._system}"
 
     def _type_text_cmd(self, text: str, press_enter: bool) -> tuple[int, str]:
         if self._system == "Darwin":
-            escaped = text.replace("\\", "\\\\").replace('"', '\\"')
-            lines = [f'tell application "System Events" to keystroke "{escaped}"']
-            if press_enter:
-                lines.append('tell application "System Events" to key code 36')
-            return self._launch(["osascript", "-e", "\n".join(lines)])
+            chunks = text.replace("\r\n", "\n").split("\n")
+            lines: list[str] = []
+            for idx, chunk in enumerate(chunks):
+                if chunk:
+                    escaped = chunk.replace("\\", "\\\\").replace('"', '\\"')
+                    lines.append(f'tell application "System Events" to keystroke "{escaped}"')
+                if idx < len(chunks) - 1 or press_enter:
+                    lines.append('tell application "System Events" to key code 36')
+            if not lines:
+                return 0, "typed empty text"
+            return self._run_cmd(["osascript", "-e", "\n".join(lines)])
+        if self._system == "Windows":
+            safe_keys = _escape_sendkeys(text) + ("{ENTER}" if press_enter else "")
+            ps = "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait($env:NANOBOT_SEND_KEYS)"
+            return self._run_cmd(
+                ["powershell", "-NoProfile", "-Command", ps],
+                env={"NANOBOT_SEND_KEYS": safe_keys},
+            )
         if shutil.which("xdotool"):
-            rc, out = self._launch(["xdotool", "type", "--delay", "12", text])
+            rc, out = self._run_cmd(["xdotool", "type", "--delay", "12", text])
             if rc == 0 and press_enter:
-                return self._launch(["xdotool", "key", "Return"])
+                return self._run_cmd(["xdotool", "key", "Return"])
             return rc, out
         return 1, f"Keystroke automation CLI unavailable on {self._system}"
