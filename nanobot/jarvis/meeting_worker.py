@@ -178,3 +178,7 @@ class MeetingWorkerQueue:
         counts = {str(r["status"]): int(r["cnt"]) for r in rows}
         counts["total"] = sum(counts.values())
         return counts
+
+    def complete_job(self, job_id: str, *, summary: str) -> bool:
+        """Mark a meeting job completed and persist its extracted summary notes."""
+        return self.update_status(job_id, status="completed", summary=summary.strip())
