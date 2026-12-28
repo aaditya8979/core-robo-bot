@@ -292,6 +292,20 @@ class PermissionGate:
             )
             return cur.rowcount > 0
 
+    def revoke_ticket(self, ticket_id: str, *, reason: str = "revoked") -> bool:
+        """Revoke an approved or pending confirmation ticket before use."""
+        clean_id = ticket_id.strip().upper()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE pending_confirmations
+                SET status = 'revoked', resolved_by = ?
+                WHERE ticket_id = ? AND status IN ('pending', 'approved')
+                """,
+                (reason[:64], clean_id),
+            )
+            return cur.rowcount > 0
+
     def get_ticket(self, ticket_id: str) -> dict[str, Any] | None:
         """Inspect a confirmation ticket record by ID."""
         clean_id = ticket_id.strip().upper()
