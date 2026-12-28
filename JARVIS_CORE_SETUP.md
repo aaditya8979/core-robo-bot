@@ -13,6 +13,7 @@ Modular personal automation runtime integrating hardware voice ingress, determin
 | **ESP32-S3 Voice Satellite Bridge** | [`esp32_bridge.py`](./nanobot/jarvis/esp32_bridge.py) | Unified WebSocket server (`ws://0.0.0.0:8766`) handling JSON voice control frames (`hello`, `listen`, `cancel`, `status`, `list_tickets`, `tts`), 16 kHz PCM stream, and hardware `confirm_ticket` button |
 | **ESP32 Firmware Sketch** | [`esp32_s3_voice_node.ino`](./firmware/esp32_s3_voice_node/esp32_s3_voice_node.ino) | Flashable Arduino sketch for ESP32/ESP32-S3 + `INMP441` I2S mic + hardware Confirm GPIO + 30s status heartbeat |
 | **OS Desktop Control Tool** | [`desktop_control.py`](./nanobot/agent/tools/desktop_control.py) | Auto-discovered `Tool` supporting verified launch/focus/read probes (`check_app_running`, `get_frontmost_app`) |
+| **On-Demand Email Check Tool** | [`email_check.py`](./nanobot/agent/tools/email_check.py) | Read-only IMAP inbox search (`unread`, `important`, `search`) returning `<UNTRUSTED_DATA>` isolated blocks |
 | **Tier-2 Approval Tool** | [`permission_confirm.py`](./nanobot/agent/tools/permission_confirm.py) | Inspects, lists, and resolves pending tickets strictly from verified direct user turns (never system/background turns) |
 | **Category 3 Meeting Worker Tool** | [`meeting_worker.py`](./nanobot/agent/tools/meeting_worker.py) | Asynchronous Google Meet / Zoom / Teams scheduler (`schedule`, `status`, `list`, `stats`, `cancel`) |
 | **Windows / macOS Desktop Profile** | [`desktop_profile.py`](./nanobot/jarvis/desktop_profile.py) | Workspace JSON ([`desktop_profile.example.json`](./desktop_profile.example.json)) configuring browser/app targets, process aliases, and custom fast-path rules across Windows & macOS |
@@ -31,8 +32,16 @@ cd /Users/aadityaagarwal/Downloads/genesis/core
 .venv/bin/python scripts/run_jarvis_core.py --init-config ./config.jarvis.local.json
 .venv/bin/python scripts/run_jarvis_core.py --init-profile ./workspace/desktop_profile.json
 
-# Start the ESP32 Voice WebSocket Bridge (ws://0.0.0.0:8766)
+# Start the ESP32 Voice WebSocket Bridge (bridge-only diagnostics)
 .venv/bin/python scripts/run_jarvis_core.py --port 8766 --workspace ./workspace
+
+# Start full live ESP32 + Brain AgentLoop + TTS voice daemon
+.venv/bin/python scripts/run_jarvis_core.py --serve-brain --config ./config.jarvis.local.json --port 8766 --workspace ./workspace
+
+# Build Phase 2 SFT/DPO/Eval dataset, preview cloud QLoRA plan, and run 200-case eval
+.venv/bin/python scripts/generate_brain_dataset.py --out-dir ./workspace/datasets --db ./workspace/jarvis_state.db
+.venv/bin/python scripts/train_jarvis_brain.py --data-dir ./workspace/datasets --dry-run
+.venv/bin/python scripts/eval_jarvis_brain.py --eval-file ./workspace/datasets/eval_prompts.jsonl --smoke
 
 # Inspect SQLite receipt stats, pending Tier-2 tickets, or gate audit log
 .venv/bin/python scripts/run_jarvis_core.py --workspace ./workspace --stats
