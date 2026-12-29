@@ -166,7 +166,7 @@ async def default_local_stt(wav_path: Path) -> str:
                     "--no-timestamps",
                     "-nt",
                     "--prompt",
-                    "Jarvis, YouTube, WhatsApp, Gmail, mute, screenshot, kholo, bhejo.",
+                    "Hey Jane, Jane, Jarvis, YouTube, WhatsApp, Gmail, mute, screenshot, open, kholo, bhejo.",
                 ],
                 capture_output=True,
                 text=True,

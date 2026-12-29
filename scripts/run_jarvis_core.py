@@ -27,6 +27,7 @@ from nanobot.jarvis.dual_llm_config import (
 )
 from nanobot.jarvis.esp32_bridge import ESP32BridgeConfig, ESP32VoiceBridge, default_local_stt
 from nanobot.jarvis.fast_router import list_supported_fast_apps
+from nanobot.jarvis.jane_hud import make_jane_hud_server
 from nanobot.jarvis.local_voice import run_local_voice_client
 from nanobot.jarvis.meeting_worker import MeetingWorkerQueue
 from nanobot.providers.factory import load_provider_snapshot
@@ -183,6 +184,8 @@ def main() -> None:
     parser.add_argument("--config", help="Path to nanobot/jarvis JSON config file")
     parser.add_argument("--serve-brain", action="store_true", help="Run full AgentLoop Brain + ESP32 bridge daemon")
     parser.add_argument("--local-voice", action="store_true", help="Use local computer microphone & speaker instead of ESP32")
+    parser.add_argument("--jane-ui", action="store_true", help="Serve visible 'Hey Jane' Wake-Word Voice HUD web UI")
+    parser.add_argument("--ui-port", type=int, default=8767, help="Port for --jane-ui HUD server")
     parser.add_argument("--hands-free", action="store_true", help="Continuous VAD listening when --local-voice is enabled")
     parser.add_argument("--ws-url", default="ws://127.0.0.1:8766", help="WebSocket URL for --local-voice client")
     parser.add_argument("--mic-device", default=":0", help="avfoundation/dshow mic device id for --local-voice")
@@ -230,6 +233,11 @@ def main() -> None:
 
     cfg_path = Path(args.config) if args.config else None
     try:
+        if args.jane_ui:
+            srv = make_jane_hud_server(host="127.0.0.1", port=args.ui_port, ws_url=args.ws_url)
+            print(f"Jane Voice HUD live on http://127.0.0.1:{args.ui_port} (ws={args.ws_url})", flush=True)
+            srv.serve_forever()
+            return
         if args.local_voice and not args.serve_brain:
             asyncio.run(
                 run_local_voice_client(

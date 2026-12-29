@@ -53,7 +53,10 @@ _MULTI_STEP_HINTS = re.compile(
 )
 _NEGATION_RE = re.compile(r"\b(?:don'?t|do\s+not|never|not|mat)\b", re.IGNORECASE)
 
-_FILLER_PREFIX = re.compile(r"^(?:(?:ok|hey|hi)\s+)?(?:(?:jarvis|hey\s+jarvis|please|pls|zara|bhai|yaar)[,\s]+)+", re.IGNORECASE)
+_FILLER_PREFIX = re.compile(
+    r"^(?:(?:ok|hey|hi)\s+)?(?:(?:jarvis|jane|jain|hey\s+jarvis|hey\s+jane|please|pls|zara|bhai|yaar)[,\s]+)+",
+    re.IGNORECASE,
+)
 _FILLER_SUFFIX = re.compile(r"(?:\s+(?:please|pls|na|yaar|bhai))+[!?.]*$|[!?.]+$", re.IGNORECASE)
 
 
