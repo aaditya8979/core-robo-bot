@@ -27,6 +27,7 @@ from nanobot.jarvis.dual_llm_config import (
 )
 from nanobot.jarvis.esp32_bridge import ESP32BridgeConfig, ESP32VoiceBridge, default_local_stt
 from nanobot.jarvis.fast_router import list_supported_fast_apps
+from nanobot.jarvis.local_voice import run_local_voice_client
 from nanobot.jarvis.meeting_worker import MeetingWorkerQueue
 from nanobot.providers.factory import load_provider_snapshot
 from nanobot.security.permission_gate import PermissionGate
@@ -181,6 +182,10 @@ def main() -> None:
     parser.add_argument("--show-audit", action="store_true", help="Print recent PermissionGate audit decisions and exit")
     parser.add_argument("--config", help="Path to nanobot/jarvis JSON config file")
     parser.add_argument("--serve-brain", action="store_true", help="Run full AgentLoop Brain + ESP32 bridge daemon")
+    parser.add_argument("--local-voice", action="store_true", help="Use local computer microphone & speaker instead of ESP32")
+    parser.add_argument("--hands-free", action="store_true", help="Continuous VAD listening when --local-voice is enabled")
+    parser.add_argument("--ws-url", default="ws://127.0.0.1:8766", help="WebSocket URL for --local-voice client")
+    parser.add_argument("--mic-device", default=":0", help="avfoundation/dshow mic device id for --local-voice")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--workspace", default="./workspace")
@@ -225,15 +230,24 @@ def main() -> None:
 
     cfg_path = Path(args.config) if args.config else None
     try:
-        asyncio.run(
-            _serve_bridge(
-                args.host,
-                args.port,
-                ws,
-                config_path=cfg_path,
-                serve_brain=bool(args.serve_brain),
+        if args.local_voice and not args.serve_brain:
+            asyncio.run(
+                run_local_voice_client(
+                    ws_url=args.ws_url,
+                    mic_device=args.mic_device,
+                    hands_free=bool(args.hands_free),
+                )
             )
-        )
+        else:
+            asyncio.run(
+                _serve_bridge(
+                    args.host,
+                    args.port,
+                    ws,
+                    config_path=cfg_path,
+                    serve_brain=bool(args.serve_brain),
+                )
+            )
     except KeyboardInterrupt:
         print("\nStopped.")
 

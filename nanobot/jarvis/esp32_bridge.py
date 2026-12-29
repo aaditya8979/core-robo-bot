@@ -144,10 +144,30 @@ async def default_local_stt(wav_path: Path) -> str:
 
     whisper_cli = shutil.which("whisper-cli")
     model_path = os.getenv("JARVIS_WHISPER_MODEL", "").strip()
+    if not model_path:
+        for candidate in (
+            Path("workspace/models/ggml-base.bin"),
+            Path("workspace/models/ggml-small.bin"),
+            Path("workspace/models/ggml-tiny.en.bin"),
+            Path.home() / ".nanobot" / "models" / "ggml-base.bin",
+        ):
+            if candidate.is_file():
+                model_path = str(candidate.resolve())
+                break
     if whisper_cli and model_path and Path(model_path).is_file():
         def _run_cpp() -> str:
             proc = subprocess.run(
-                [whisper_cli, "-m", model_path, "-f", str(wav_path), "--no-timestamps", "-nt"],
+                [
+                    whisper_cli,
+                    "-m",
+                    model_path,
+                    "-f",
+                    str(wav_path),
+                    "--no-timestamps",
+                    "-nt",
+                    "--prompt",
+                    "Jarvis, YouTube, WhatsApp, Gmail, mute, screenshot, kholo, bhejo.",
+                ],
                 capture_output=True,
                 text=True,
                 check=False,
