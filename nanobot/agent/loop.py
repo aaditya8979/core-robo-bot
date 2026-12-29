@@ -213,6 +213,7 @@ class TurnContext:
     run_started_at: float = field(init=False, repr=False)
     turn_latency_ms: int | None = None
     usage: LLMUsage | None = None
+    supervisor_ledger: Any | None = None
 
     def require_runtime(self) -> LLMRuntime:
         if self.runtime is None:
@@ -1588,10 +1589,12 @@ class AgentLoop:
         return command_matched
 
     async def _dispatch_fast_path(self, ctx: TurnContext) -> bool:
-        """Execute deterministic Category 1 desktop commands without waking any LLM."""
+        """Execute deterministic Category 1 / Ambiguity / Cat-2 workflow commands before waking LLM."""
         settings = self.settings_store.current
+        use_fast_path = bool(getattr(settings, "fast_path_desktop", False))
+        use_supervisor = bool(getattr(settings, "cognitive_supervisor", False))
         if (
-            not getattr(settings, "fast_path_desktop", False)
+            (not use_fast_path and not use_supervisor)
             or ctx.kind is not TurnKind.USER
             or ctx.msg.channel == "system"
             or ctx.msg.metadata.get(BACKGROUND_CHECK_META)
@@ -1607,13 +1610,7 @@ class AgentLoop:
             session=ctx.session,
         )
         profile = DesktopProfile.load(scope.project_path)
-        fast = match_fast_path(ctx.msg.content, profile=profile)
-        if fast is None or fast.tool_name != "desktop_control":
-            return False
-
         tools = self._session_tools(ctx.tools, ctx.session)
-        if not tools.has(fast.tool_name):
-            return False
 
         req = RequestContext(
             channel=ctx.delivery.route.channel,
@@ -1622,9 +1619,28 @@ class AgentLoop:
             original_user_text=ctx.msg.content,
             workspace=scope.project_path,
         )
-        with request_context(req):
-            raw_result = await tools.execute(fast.tool_name, fast.args)
-        reply_text = str(raw_result)
+
+        if use_supervisor:
+            from nanobot.jarvis.supervisor import CognitiveSupervisor
+
+            supervisor = CognitiveSupervisor(scope.project_path)
+            with request_context(req):
+                handled, reply_text, _route_kind = await supervisor.try_handle_before_llm(
+                    user_text=ctx.msg.content,
+                    tools=tools,
+                    profile=profile,
+                    fast_path_enabled=use_fast_path,
+                )
+            if not handled or reply_text is None:
+                return False
+        else:
+            fast = match_fast_path(ctx.msg.content, profile=profile)
+            if fast is None or fast.tool_name != "desktop_control" or not tools.has(fast.tool_name):
+                return False
+            with request_context(req):
+                raw_result = await tools.execute(fast.tool_name, fast.args)
+            reply_text = str(raw_result)
+
         ctx.final_content = reply_text
         ctx.outbound = OutboundMessage(
             channel=ctx.delivery.route.channel,
@@ -1658,6 +1674,14 @@ class AgentLoop:
         await ctx.delivery.runtime_admitted(runtime)
 
         ctx.request_context = await self._request_context_for_turn(ctx, scope)
+        if ctx.kind is TurnKind.USER and getattr(self.settings_store.current, "cognitive_supervisor", False):
+            from nanobot.jarvis.supervisor import CognitiveSupervisor
+
+            ctx.supervisor_ledger = CognitiveSupervisor(scope.project_path).create_ledger(
+                user_prompt=ctx.msg.content,
+                channel=ctx.delivery.route.channel,
+                chat_id=ctx.delivery.route.chat_id,
+            )
         if ctx.kind is TurnKind.USER:
             ctx.runtime_context_blocks = await self._resolve_runtime_context_for_turn(ctx)
         staged_provider_state = False
@@ -1704,6 +1728,12 @@ class AgentLoop:
         ctx.run_started_at = time.time()
         await ctx.delivery.running(started_at=ctx.run_started_at)
         assert ctx.transcript_input is not None
+        turn_hooks = list(ctx.hooks)
+        if ctx.supervisor_ledger is not None:
+            from nanobot.jarvis.supervisor import CognitiveSupervisor, create_supervisor_hook
+
+            sup_workspace = ctx.request_context.workspace if ctx.request_context else self.workspace
+            turn_hooks = [create_supervisor_hook(ctx.supervisor_ledger, CognitiveSupervisor(sup_workspace)), *turn_hooks]
         result = await self._run_agent_loop(
             ctx.transcript_input,
             runtime=runtime,
@@ -1712,7 +1742,7 @@ class AgentLoop:
             pending_queue=ctx.pending_queue,
             ephemeral=ctx.ephemeral,
             run_extra_hooks_for_ephemeral=ctx.run_extra_hooks_for_ephemeral,
-            hooks=ctx.hooks,
+            hooks=turn_hooks,
             hook_factories=ctx.hook_factories,
             tools=ctx.tools,
             request_context=ctx.request_context,
@@ -1733,6 +1763,24 @@ class AgentLoop:
         ctx.failure_error_kind = result.failure_error_kind
         ctx.failure_message = result.error
         ctx.suppress_response = result.reply_delivered
+        if (
+            ctx.kind is TurnKind.USER
+            and ctx.supervisor_ledger is not None
+            and getattr(self.settings_store.current, "cognitive_supervisor", False)
+        ):
+            from nanobot.jarvis.supervisor import CognitiveSupervisor
+
+            sup_workspace = ctx.request_context.workspace if ctx.request_context else self.workspace
+            enforced = CognitiveSupervisor(sup_workspace).enforce_receipt_grounded_reply(
+                ctx.supervisor_ledger,
+                ctx.final_content,
+            )
+            if enforced != ctx.final_content:
+                ctx.final_content = enforced
+                if ctx.all_messages and ctx.all_messages[-1].get("role") == "assistant":
+                    ctx.all_messages[-1] = {**ctx.all_messages[-1], "content": enforced}
+            if ctx.supervisor_ledger.pending_ticket_records or ctx.supervisor_ledger.unrecovered_failures:
+                ctx.suppress_response = False
         ctx.usage = result.usage
         ctx.delivery.record_usage(result.round_usages)
 
@@ -1906,14 +1954,25 @@ class AgentLoop:
         initial_message: InboundMessage | None,
     ) -> Callable[[TranscriptInput], list[dict[str, Any]]]:
         compact = bool(getattr(run_ctx.settings, "compact_system_prompt", False))
-        extra_guidance: str | None = None
+        use_supervisor = bool(getattr(run_ctx.settings, "cognitive_supervisor", False))
+        guidance_parts: list[str] = []
         if compact:
             db_path = run_ctx.effective_scope.project_path / "jarvis_state.db"
             if db_path.is_file():
                 from nanobot.execution.verifier import PostConditionVerifier
 
                 lessons = PostConditionVerifier(db_path).format_failure_lessons(limit=3)
-                extra_guidance = lessons or None
+                if lessons:
+                    guidance_parts.append(lessons)
+        if use_supervisor and initial_message is not None:
+            from nanobot.jarvis.supervisor import EntityStore
+
+            entity_hint = EntityStore(
+                run_ctx.effective_scope.project_path / "jarvis_state.db"
+            ).format_prompt_entities(initial_message.content)
+            if entity_hint:
+                guidance_parts.append(entity_hint)
+        extra_guidance: str | None = "\n\n".join(guidance_parts) if guidance_parts else None
 
         transcript_builder = partial(
             self.context.build_transcript,
@@ -2012,9 +2071,26 @@ class AgentLoop:
         if getattr(settings, "top_k_tool_filtering", False) and transcript_input.current_message:
             from nanobot.jarvis.fast_router import select_top_k_tool_names
 
+            extra_tools: list[str] = []
+            if getattr(settings, "cognitive_supervisor", False):
+                from nanobot.jarvis.supervisor import EntityStore
+
+                matched_ents = EntityStore(effective_scope.project_path / "jarvis_state.db").match_entities_in_prompt(
+                    transcript_input.current_message,
+                    limit=5,
+                )
+                for ent in matched_ents:
+                    if ent.entity_type == "meeting":
+                        extra_tools.append("meeting_worker")
+                    elif ent.entity_type == "contact":
+                        extra_tools.append("message")
+                    elif ent.entity_type == "app":
+                        extra_tools.append("desktop_control")
+
             top_names = select_top_k_tool_names(
                 transcript_input.current_message,
                 max_tools=getattr(settings, "top_k_max_tools", 8),
+                extra_tools=extra_tools,
             )
             effective_tools = effective_tools.with_schema_whitelist(frozenset(top_names))
 

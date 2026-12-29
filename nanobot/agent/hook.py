@@ -110,6 +110,15 @@ class AgentHook:
     async def before_execute_tools(self, context: AgentHookContext) -> None:
         pass
 
+    async def check_tool_call(
+        self,
+        context: AgentHookContext,
+        tool_call: ToolCallRequest,
+        tool: Any,
+        params: Any,
+    ) -> Any | None:
+        return None
+
     async def before_execute_tool(
         self,
         context: AgentHookContext,
@@ -222,6 +231,28 @@ class CompositeHook(AgentHook):
 
     async def before_execute_tools(self, context: AgentHookContext) -> None:
         await self._for_each_hook_safe("before_execute_tools", context)
+
+    async def check_tool_call(
+        self,
+        context: AgentHookContext,
+        tool_call: ToolCallRequest,
+        tool: Any,
+        params: Any,
+    ) -> Any | None:
+        for h in self._hooks:
+            if getattr(h, "_reraise", False):
+                verdict = await h.check_tool_call(context, tool_call, tool, params)
+            else:
+                try:
+                    verdict = await h.check_tool_call(context, tool_call, tool, params)
+                except Exception:
+                    logger.opt(exception=tool_log_content_allowed()).error(
+                        "AgentHook.check_tool_call error in {}", type(h).__name__,
+                    )
+                    verdict = None
+            if verdict is not None:
+                return verdict
+        return None
 
     async def before_execute_tool(
         self,

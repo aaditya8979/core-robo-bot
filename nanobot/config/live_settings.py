@@ -20,6 +20,7 @@ class SettingsSnapshot:
     top_k_tool_filtering: bool = False
     top_k_max_tools: int = 8
     compact_system_prompt: bool = False
+    cognitive_supervisor: bool = False
 
 
 _FIELDS = {
@@ -33,6 +34,7 @@ _FIELDS = {
     "agents.defaults.top_k_tool_filtering": "top_k_tool_filtering",
     "agents.defaults.top_k_max_tools": "top_k_max_tools",
     "agents.defaults.compact_system_prompt": "compact_system_prompt",
+    "agents.defaults.cognitive_supervisor": "cognitive_supervisor",
     "gateway.restart_mode": "restart_mode",
 }
 
@@ -56,6 +58,7 @@ class SettingsStore:
             top_k_tool_filtering=settings.top_k_tool_filtering,
             top_k_max_tools=settings.top_k_max_tools,
             compact_system_prompt=settings.compact_system_prompt,
+            cognitive_supervisor=settings.cognitive_supervisor,
         ))
 
     @property

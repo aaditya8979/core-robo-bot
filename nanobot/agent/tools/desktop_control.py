@@ -78,6 +78,7 @@ class DesktopControlTool(Tool):
     ) -> None:
         db_path = workspace / "jarvis_state.db"
         self.workspace = workspace
+        self._custom_profile = profile is not None
         self.profile = profile or DesktopProfile.load(workspace)
         self.permission_gate = permission_gate or PermissionGate(db_path)
         self.verifier = verifier or PostConditionVerifier(db_path, system_name=system_name, profile=self.profile)
@@ -92,7 +93,8 @@ class DesktopControlTool(Tool):
     def normalize_params(self, params: dict[str, Any]) -> dict[str, Any]:
         """Repair common 3B-7B LLM parameter-name hallucinations before JSON schema validation."""
         out = dict(params)
-        if "target" not in out:
+        if not str(out.get("target") or "").strip():
+            out.pop("target", None)
             for alias in ("app", "application", "url", "text", "query", "window", "name"):
                 val = out.pop(alias, None)
                 if val is not None and str(val).strip():
@@ -163,6 +165,9 @@ class DesktopControlTool(Tool):
         }
 
     async def execute(self, **kwargs: Any) -> Any:
+        if not self._custom_profile:
+            self.profile = DesktopProfile.load(self.workspace)
+            self.verifier.profile = self.profile
         norm = self.normalize_params(kwargs)
         action = str(norm.get("action") or "").strip().lower()
         target = str(norm.get("target") or "").strip()
@@ -222,6 +227,9 @@ class DesktopControlTool(Tool):
             key = target.lower()
             app_urls = self.profile.app_urls
             if key in app_urls:
+                url_check = self.verifier.verify_url_syntax(app_urls[key])
+                if not url_check.ok:
+                    return url_check
                 rc, out = self._open_url_cmd(app_urls[key])
                 if rc != 0:
                     return self.verifier.verify_command_receipt(
@@ -256,8 +264,15 @@ class DesktopControlTool(Tool):
         if action == "screenshot":
             shot_path = self.workspace / "screenshots" / "latest_capture.png"
             shot_path.parent.mkdir(parents=True, exist_ok=True)
+            prev_mtime_ns = shot_path.stat().st_mtime_ns if shot_path.exists() else 0
             rc, out = self._screenshot_cmd(shot_path)
-            if rc == 0 and shot_path.exists() and shot_path.stat().st_size > 0:
+            if (
+                rc == 0
+                and shot_path.exists()
+                and shot_path.stat().st_size > 0
+                and shot_path.stat().st_mtime_ns >= prev_mtime_ns
+                and (prev_mtime_ns == 0 or shot_path.stat().st_mtime_ns > prev_mtime_ns or self._custom_launcher is not None)
+            ):
                 return VerifiedReceipt(
                     ok=True,
                     tool_name=self.name,
@@ -348,7 +363,7 @@ class DesktopControlTool(Tool):
             ps = f"$w = New-Object -ComObject WScript.Shell; {key_expr}"
             return self._run_cmd(["powershell", "-NoProfile", "-Command", ps])
         if shutil.which("pactl"):
-            arg = {"mute": "toggle", "volume_up": "+10%", "volume_down": "-10%"}[action]
+            arg = {"mute": "1", "volume_up": "+10%", "volume_down": "-10%"}[action]
             flag = "set-sink-mute" if action == "mute" else "set-sink-volume"
             return self._run_cmd(["pactl", flag, "@DEFAULT_SINK@", arg])
         return 1, f"Audio control CLI unavailable on {self._system}"
@@ -397,7 +412,7 @@ class DesktopControlTool(Tool):
                 env={"NANOBOT_SEND_KEYS": safe_keys},
             )
         if shutil.which("xdotool"):
-            rc, out = self._run_cmd(["xdotool", "type", "--delay", "12", text])
+            rc, out = self._run_cmd(["xdotool", "type", "--delay", "12", "--", text])
             if rc == 0 and press_enter:
                 return self._run_cmd(["xdotool", "key", "Return"])
             return rc, out

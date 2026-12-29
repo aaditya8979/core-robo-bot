@@ -18,7 +18,7 @@ class FastPathCommand:
     matched_rule: str
 
 
-_OPEN_VERBS = r"(?:open|launch|start|kholo|khol|chalu\s+karo|chalao|run)"
+_OPEN_VERBS = r"(?:open|launch|start|kholo|khol|chalu\s+karo?|chalao|run)"
 
 _APP_PATTERNS: tuple[tuple[re.Pattern[str], str, str], ...] = (
     (re.compile(rf"\b{_OPEN_VERBS}\s+(?:youtube|yt)\b|\b(?:youtube|yt)\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "YouTube"),
@@ -29,9 +29,11 @@ _APP_PATTERNS: tuple[tuple[re.Pattern[str], str, str], ...] = (
     (re.compile(rf"\b{_OPEN_VERBS}\s+safari\b|\bsafari\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Safari"),
     (re.compile(rf"\b{_OPEN_VERBS}\s+spotify\b|\bspotify\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Spotify"),
     (re.compile(rf"\b{_OPEN_VERBS}\s+notes\b|\bnotes\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Notes"),
-    (re.compile(rf"\b{_OPEN_VERBS}\s+(?:vscode|vs\s*code)\b", re.IGNORECASE), "open_app", "Visual Studio Code"),
+    (re.compile(rf"\b{_OPEN_VERBS}\s+(?:vscode|vs\s*code)\b|\b(?:vscode|vs\s*code)\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Visual Studio Code"),
     (re.compile(rf"\b{_OPEN_VERBS}\s+slack\b|\bslack\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Slack"),
     (re.compile(rf"\b{_OPEN_VERBS}\s+zoom\b|\bzoom\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Zoom"),
+    (re.compile(rf"\b{_OPEN_VERBS}\s+discord\b|\bdiscord\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Discord"),
+    (re.compile(rf"\b{_OPEN_VERBS}\s+(?:microsoft\s+)?teams\b|\b(?:microsoft\s+)?teams\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Teams"),
     (re.compile(rf"\b{_OPEN_VERBS}\s+notion\b|\bnotion\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Notion"),
     (re.compile(rf"\b{_OPEN_VERBS}\s+obsidian\b|\bobsidian\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Obsidian"),
     (re.compile(rf"\b{_OPEN_VERBS}\s+finder\b|\bfinder\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Finder"),
@@ -46,12 +48,12 @@ _APP_PATTERNS: tuple[tuple[re.Pattern[str], str, str], ...] = (
 )
 
 _MULTI_STEP_HINTS = re.compile(
-    r"\b(?:and|aur|fir|phir|then|reply|draft|send|bhej|likh|check|padh|important|meet|attend|notes|summary)\b",
+    r"\b(?:and|aur|fir|phir|then|reply|draft|send|bhej|likh|check|padh|important|meet|attend|summary)\b",
     re.IGNORECASE,
 )
+_NEGATION_RE = re.compile(r"\b(?:don'?t|do\s+not|never|not|mat)\b", re.IGNORECASE)
 
-
-_FILLER_PREFIX = re.compile(r"^(?:(?:jarvis|hey\s+jarvis|please|pls|zara|bhai|yaar)[,\s]+)+", re.IGNORECASE)
+_FILLER_PREFIX = re.compile(r"^(?:(?:ok|hey|hi)\s+)?(?:(?:jarvis|hey\s+jarvis|please|pls|zara|bhai|yaar)[,\s]+)+", re.IGNORECASE)
 _FILLER_SUFFIX = re.compile(r"(?:\s+(?:please|pls|na|yaar|bhai))+[!?.]*$|[!?.]+$", re.IGNORECASE)
 
 
@@ -74,8 +76,22 @@ def match_fast_path(
     if profile is not None and not profile.fast_path_enabled:
         return None
     text = _normalize_fast_query(user_text)
-    if not text or len(text) > 120:
+    if not text or len(text) > 120 or _NEGATION_RE.search(text):
         return None
+
+    # Allow clean single-URL open before _MULTI_STEP_HINTS checks URL path segments
+    url_match = _URL_OPEN_RE.match(text)
+    if url_match:
+        target_url = url_match.group(1).rstrip(".,;:")
+        if target_url.endswith(")") and "(" not in target_url:
+            target_url = target_url.rstrip(")")
+        return FastPathCommand(
+            tool_name="desktop_control",
+            args={"action": "open_url", "target": target_url},
+            category="cat1",
+            matched_rule="open_url",
+        )
+
     # Any multi-step conjunction routes straight to LLM / Category 2 planner
     if _MULTI_STEP_HINTS.search(text):
         return None
@@ -85,40 +101,32 @@ def match_fast_path(
             pat_raw = str(rule.get("pattern") or "").strip()
             if not pat_raw:
                 continue
+            raw_args = rule.get("args")
+            args_dict = dict(raw_args) if isinstance(raw_args, dict) else {}
             try:
                 if re.search(pat_raw, text, re.IGNORECASE):
                     return FastPathCommand(
                         tool_name=str(rule.get("tool_name") or "desktop_control"),
-                        args=dict(rule.get("args") or {}),
+                        args=args_dict,
                         category="cat1",
                         matched_rule=str(rule.get("rule") or f"custom:{pat_raw}"),
                     )
             except re.error:
                 continue
 
-    url_match = _URL_OPEN_RE.match(text)
-    if url_match:
-        target_url = url_match.group(1).rstrip(".,)")
-        return FastPathCommand(
-            tool_name="desktop_control",
-            args={"action": "open_url", "target": target_url},
-            category="cat1",
-            matched_rule="open_url",
-        )
-
     if len(text) > 80:
         return None
 
     low = text.lower()
-    if re.search(r"\b(?:mute|awaz\s+band|awaaz\s+band|chup\s+ho\s+ja)\b", low):
+    if re.search(r"\b(?:mute|awaa?z\s+band|chup\s+ho\s+ja)\b", low):
         return FastPathCommand("desktop_control", {"action": "mute"}, "cat1", "mute")
-    if re.search(r"\b(?:volume\s+up|awaz\s+badhao|awaaz\s+tej\s+karo)\b", low):
+    if re.search(r"\b(?:volume\s+up|awaa?z\s+badhao|awaa?z\s+tej(?:\s+karo)?)\b", low):
         return FastPathCommand("desktop_control", {"action": "volume_up"}, "cat1", "volume_up")
-    if re.search(r"\b(?:volume\s+down|awaz\s+kam|awaaz\s+dheemi\s+karo)\b", low):
+    if re.search(r"\b(?:volume\s+down|awaa?z\s+kam(?:\s+karo)?|awaa?z\s+dheemi(?:\s+karo)?)\b", low):
         return FastPathCommand("desktop_control", {"action": "volume_down"}, "cat1", "volume_down")
     if re.search(r"\b(?:gaana\s+chalao|play\s+spotify)\b", low):
         return FastPathCommand("desktop_control", {"action": "open_app", "target": "Spotify"}, "cat1", "open_app:Spotify")
-    if re.search(r"\b(?:take\s+a?\s*screenshot|screenshot\s+lo)\b", low):
+    if re.search(r"\b(?:take\s+a?\s*screenshot|screen\s*shot\s+lo)\b", low):
         return FastPathCommand("desktop_control", {"action": "screenshot"}, "cat1", "screenshot")
 
     for pattern, action, target in _APP_PATTERNS:
@@ -150,7 +158,7 @@ def select_top_k_tool_names(
         if str(tool_name).strip():
             add(str(tool_name).strip())
 
-    if any(k in low for k in ("meet", "zoom", "teams", "call", "attend", "notes", "schedule", "remind")):
+    if any(k in low for k in ("meet", "zoom", "teams", "call", "attend", "join", "standup", "notes", "schedule", "remind")):
         add("meeting_worker")
         add("cron")
     if any(k in low for k in ("mail", "gmail", "email", "inbox", "padh", "reply", "whatsapp", "message", "text", "bhej", "msg")):

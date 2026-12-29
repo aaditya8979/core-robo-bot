@@ -171,6 +171,7 @@ async def _execute_tool_call_inner(
             if len(prepared_tuple) == 3:
                 tool, params, prep_error = cast(tuple[Any, Any, str | None], prepared_tuple)
     if prep_error:
+        await hook.on_execute_tool_error(context, tool_call, tool, params, prep_error)
         payload = with_tool_error_hint(prep_error)
         event = {
             "name": tool_call.name,
@@ -189,6 +190,15 @@ async def _execute_tool_call_inner(
         return payload, event
 
     binding = tools.get(tool_call.name) if tools is not run_tools else None
+    blocked_result = await hook.check_tool_call(context, tool_call, tool, params)
+    if blocked_result is not None:
+        detail = str(blocked_result).replace("\n", " ").strip()[:120]
+        event = {"name": tool_call.name, "status": "error", "detail": detail}
+        if isinstance(blocked_result, ToolResult) and blocked_result.error_code:
+            event["error_code"] = blocked_result.error_code
+        payload = with_tool_error_hint(blocked_result)
+        await hook.on_execute_tool_error(context, tool_call, tool, params, blocked_result)
+        return payload, event
     await hook.before_execute_tool(context, tool_call, tool, params)
     try:
         with file_read_context(tool_call.id, read_results):

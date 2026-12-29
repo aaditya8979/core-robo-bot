@@ -56,6 +56,7 @@ ALLOWED_APPS: frozenset[str] = frozenset({
     "notepad",
     "spotify",
     "visual studio code",
+    "vs code",
     "vscode",
     "code",
     "calculator",
@@ -198,18 +199,19 @@ class PermissionGate:
                 return RiskTier.TIER_3_HARD_DENY, f"Unsupported desktop_control action: {action!r}"
             if action in ("check_app_running", "get_frontmost_app", "screenshot"):
                 return RiskTier.TIER_0_READ, None
-            if action == "open_app":
+            if action in ("open_app", "focus_window"):
                 app = str(params.get("target") or "").strip().lower()
                 allowed = ALLOWED_APPS | {str(a).strip().lower() for a in (extra_allowed_apps or ()) if str(a).strip()}
-                if app not in allowed:
+                if app and app not in allowed:
                     return RiskTier.TIER_3_HARD_DENY, f"App {app!r} is not in ALLOWED_APPS."
             if action == "open_url":
                 url = str(params.get("target") or "").strip().lower()
                 if not (url.startswith("https://") or url.startswith("http://")):
                     return RiskTier.TIER_3_HARD_DENY, "Only http:// and https:// URLs are allowed."
             if action == "type_text":
-                # Typing into arbitrary active windows with Enter enabled can execute unintended sends
-                if bool(params.get("press_enter", False)):
+                # Typing with Enter OR embedded newlines can execute unintended submissions/commands
+                target_txt = str(params.get("target") or "")
+                if bool(params.get("press_enter", False)) or "\n" in target_txt or "\r" in target_txt:
                     return RiskTier.TIER_2_EXTERNAL_CONFIRM, None
             return RiskTier.TIER_1_LOCAL_REVERSIBLE, None
 

@@ -240,6 +240,11 @@ class ESP32VoiceBridge:
         self._devices[device_id] = ws
         try:
             async for raw in ws:
+                # Re-sync local device_id if a prior 'hello' frame re-keyed self._devices
+                for registered_id, registered_ws in list(self._devices.items()):
+                    if registered_ws is ws:
+                        device_id = registered_id
+                        break
                 if isinstance(raw, (bytes, bytearray)):
                     buf = self._buffers[device_id]
                     if len(buf) + len(raw) <= self.config.max_buffer_bytes:
@@ -254,8 +259,9 @@ class ESP32VoiceBridge:
         except websockets.ConnectionClosed:
             pass
         finally:
-            self._devices.pop(device_id, None)
-            self._buffers.pop(device_id, None)
+            for registered_id in [k for k, v in list(self._devices.items()) if v is ws or k == device_id]:
+                self._devices.pop(registered_id, None)
+                self._buffers.pop(registered_id, None)
 
     async def handle_text_frame(self, device_id: str, raw_text: str) -> dict[str, Any] | None:
         text = raw_text.strip()
@@ -274,9 +280,12 @@ class ESP32VoiceBridge:
 
         msg_type = str(msg.get("type") or "").lower()
         if msg_type == "hello":
-            declared_id = str(msg.get("device_id") or device_id)
-            if declared_id != device_id and device_id in self._devices:
-                self._devices[declared_id] = self._devices.pop(device_id)
+            declared_id = str(msg.get("device_id") or device_id).strip() or device_id
+            if declared_id != device_id:
+                if device_id in self._devices:
+                    self._devices[declared_id] = self._devices.pop(device_id)
+                if device_id in self._buffers:
+                    self._buffers[declared_id] = self._buffers.pop(device_id)
             return {
                 "type": "hello",
                 "transport": "websocket",

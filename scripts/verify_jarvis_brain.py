@@ -197,6 +197,26 @@ async def run_smoke() -> None:
             assert gate.evaluate(tool_name="exec", args={"command": "rm -rf /"}).status is GateStatus.DENIED
             assert PostConditionVerifier(ws / "jarvis_state.db").summary_stats()["total"] >= 0
 
+            # Also verify CognitiveSupervisor live mode (ambiguity gate + grounded ticket lock)
+            from nanobot.config.live_settings import SettingsStore
+
+            sup_settings = settings.model_copy(update={"cognitive_supervisor": True})
+            loop.settings_store = SettingsStore.from_defaults(sup_settings)
+            out_amb = await loop._process_message(
+                InboundMessage(channel="telegram", sender_id="smoke", chat_id="sup-1", content="Join my meeting")
+            )
+            assert out_amb is not None and "link" in out_amb.content.lower()
+
+            out_sup = await loop._process_message(
+                InboundMessage(
+                    channel="telegram",
+                    sender_id="smoke",
+                    chat_id="sup-2",
+                    content="Schedule https://meet.google.com/abc-defg-hij at 16:00",
+                )
+            )
+            assert out_sup is not None and "Confirmation required" in out_sup.content
+
         await bridge.stop()
         print("JarvisCore live smoke verification succeeded cleanly.")
 

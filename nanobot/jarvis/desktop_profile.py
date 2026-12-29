@@ -185,6 +185,13 @@ class DesktopProfile:
         raw_fast = raw.get("extra_fast_paths")
         extra_fast = [dict(r) for r in raw_fast if isinstance(r, dict)] if isinstance(raw_fast, list) else []
 
+        def _safe_int(val: Any, default: int, lo: int, hi: int) -> int:
+            try:
+                num = int(val)
+            except (TypeError, ValueError):
+                return default
+            return max(lo, min(hi, num))
+
         return cls(
             app_urls=_merge_lower_dict(DEFAULT_APP_URLS, raw.get("app_urls")),
             darwin_apps=_merge_lower_dict(DEFAULT_DARWIN_APPS, raw.get("darwin_apps")),
@@ -193,10 +200,10 @@ class DesktopProfile:
             process_aliases=aliases,
             extra_allowed_apps=extra_allowed,
             extra_fast_paths=extra_fast,
-            windows_volume_steps=max(1, min(20, int(raw.get("windows_volume_steps", 5)))),
+            windows_volume_steps=_safe_int(raw.get("windows_volume_steps"), 5, 1, 20),
             fast_path_enabled=bool(raw.get("fast_path_enabled", True)),
             top_k_tool_filtering=bool(raw.get("top_k_tool_filtering", False)),
-            top_k_max_tools=max(4, min(20, int(raw.get("top_k_max_tools", 8)))),
+            top_k_max_tools=_safe_int(raw.get("top_k_max_tools"), 8, 4, 20),
         )
 
     @classmethod

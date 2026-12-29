@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import re
 from contextlib import suppress
 from pathlib import Path
 
@@ -111,6 +112,9 @@ async def _serve_bridge(
                             return str(data["error_message"]), None
                 except Exception:
                     pass
+            m_tid = re.search(r"\bticket\s+([A-Fa-f0-9]{6})\b", clean)
+            if m_tid:
+                return clean, m_tid.group(1).upper()
             return clean, None
 
         async def _forward_outbound() -> None:

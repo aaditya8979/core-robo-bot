@@ -46,6 +46,7 @@ def build_jarvis_config_dict(
                 "top_k_tool_filtering": True,
                 "top_k_max_tools": 8,
                 "compact_system_prompt": True,
+                "cognitive_supervisor": True,
                 "fallback_models": [
                     {
                         "provider": "ollama",

@@ -358,8 +358,9 @@ class PostConditionVerifier:
         """Validate that an opened URL uses HTTP/HTTPS with a non-empty hostname."""
         from urllib.parse import urlparse
 
-        parsed = urlparse((url or "").strip())
-        if parsed.scheme in ("http", "https") and parsed.hostname:
+        clean = (url or "").strip()
+        parsed = urlparse(clean)
+        if clean and not any(ch.isspace() for ch in clean) and parsed.scheme in ("http", "https") and parsed.hostname:
             return VerifiedReceipt(
                 ok=True,
                 tool_name="desktop_control",
