@@ -19,6 +19,8 @@ ExecLauncher = Callable[[list[str]], tuple[int, str]]
 _CACHE_LOCK = threading.Lock()
 _UI_CACHE: dict[tuple[str, bool, int, int], tuple[float, dict[str, Any]]] = {}
 _AX_LOCK = threading.Lock()
+_APP_INDEX_CACHE: tuple[float, dict[str, str]] | None = None
+_PERM_CACHE: tuple[float, dict[str, Any]] | None = None
 
 _BROWSER_URL_SCRIPTS: dict[str, str] = {
     "Safari": 'tell application "Safari" to if (count of documents) > 0 then return URL of current tab of front window',
@@ -31,6 +33,71 @@ def invalidate_live_desktop_cache() -> None:
     """Drop cached live desktop probes after any mutating desktop action."""
     with _CACHE_LOCK:
         _UI_CACHE.clear()
+
+
+def discover_installed_apps(*, system_name: str | None = None, cache_ttl_sec: float = 60.0) -> dict[str, str]:
+    """Return {lowercase_name: DisplayAppName} for GUI apps installed on the system."""
+    global _APP_INDEX_CACHE
+    sys_name = system_name or platform.system()
+    if sys_name != "Darwin":
+        return {}
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        if _APP_INDEX_CACHE is not None and (now - _APP_INDEX_CACHE[0]) <= cache_ttl_sec:
+            return dict(_APP_INDEX_CACHE[1])
+    found: dict[str, str] = {}
+    app_dirs = (
+        Path("/Applications"),
+        Path("/System/Applications"),
+        Path("/System/Applications/Utilities"),
+        Path.home() / "Applications",
+    )
+    for base in app_dirs:
+        if not base.is_dir():
+            continue
+        try:
+            for item in base.iterdir():
+                if item.suffix == ".app":
+                    stem = item.stem.strip()
+                    if stem:
+                        found.setdefault(stem.lower(), stem)
+        except OSError:
+            continue
+    with _CACHE_LOCK:
+        _APP_INDEX_CACHE = (now, dict(found))
+    return found
+
+
+def probe_accessibility_permissions(*, system_name: str | None = None, cache_ttl_sec: float = 10.0) -> dict[str, Any]:
+    """Fast read-only TCC accessibility and screen-recording readiness check."""
+    global _PERM_CACHE
+    sys_name = system_name or platform.system()
+    if sys_name != "Darwin":
+        return {"accessibility": True, "screen_recording": True}
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        if _PERM_CACHE is not None and (now - _PERM_CACHE[0]) <= cache_ttl_sec:
+            return dict(_PERM_CACHE[1])
+    perms: dict[str, Any] = {"accessibility": None, "screen_recording": None}
+    try:
+        import ctypes
+
+        app_svc = ctypes.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
+        app_svc.AXIsProcessTrusted.restype = ctypes.c_bool
+        perms["accessibility"] = bool(app_svc.AXIsProcessTrusted())
+    except Exception:
+        pass
+    try:
+        import ctypes
+
+        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        cg.CGPreflightScreenCaptureAccess.restype = ctypes.c_bool
+        perms["screen_recording"] = bool(cg.CGPreflightScreenCaptureAccess())
+    except Exception:
+        pass
+    with _CACHE_LOCK:
+        _PERM_CACHE = (now, dict(perms))
+    return perms
 
 
 def ensure_mac_ax_helper(workspace: Path | None = None) -> Path | None:
@@ -380,61 +447,69 @@ def collect_live_desktop_state(
     ui["recent_receipts"] = recent_receipts
     ui["pending_tickets"] = pending_tickets
     ui["saved_entities"] = saved_entities
+    if launcher is None and (system_name or platform.system()) == "Darwin":
+        installed = discover_installed_apps(system_name=system_name)
+        ui["installed_apps"] = sorted(set(installed.values()))[:45]
+        ui["permissions"] = probe_accessibility_permissions(system_name=system_name)
     return ui
 
 
 def format_live_desktop_context(state: dict[str, Any]) -> RuntimeContextBlock:
-    """Format live desktop snapshot safely, tagging screen/UI data as untrusted input."""
+    """Format compact, token-efficient live desktop & Accessibility state safely."""
     lines: list[str] = [
-        "Live Desktop & Workspace State (captured immediately before this turn):",
-        f"- Active OS: {state.get('platform') or platform.system()}",
+        f"Live System & Accessibility State ({state.get('platform') or platform.system()}):",
     ]
     front_app = str(state.get("frontmost_app") or "").strip()
-    if front_app:
-        lines.append(f"- Frontmost Application: {front_app}")
     running = [str(a) for a in (state.get("running_apps") or []) if str(a).strip()]
-    if running:
-        lines.append(f"- Open Applications: {', '.join(running)}")
+    if front_app or running:
+        lines.append(f"- Frontmost: {front_app or 'unknown'} | Running Apps: {', '.join(running[:12]) or 'none'}")
+
+    perms = state.get("permissions") or {}
+    if perms:
+        lines.append(
+            f"- Core Permissions: accessibility={perms.get('accessibility')}, screen_recording={perms.get('screen_recording')}"
+        )
+
+    installed = [str(a) for a in (state.get("installed_apps") or []) if str(a).strip()]
+    if installed:
+        lines.append(f"- Installed Apps ({len(installed)}): {', '.join(installed[:25])}")
 
     recent = state.get("recent_receipts") or []
     if recent:
         summary = "; ".join(
             f"{r['action']}({'ok' if r['ok'] else 'fail'}, {r['age_sec']}s ago)"
-            for r in recent[:4]
+            for r in recent[:3]
         )
-        lines.append(f"- Recent Verified Actions: {summary}")
+        lines.append(f"- Recent Actions: {summary}")
 
     pending = state.get("pending_tickets") or []
     if pending:
-        tickets = "; ".join(f"{p['ticket_id']}:{p['tool_name']}" for p in pending)
-        lines.append(f"- Pending Confirmation Tickets: {tickets}")
+        tickets = "; ".join(f"{p['ticket_id']}:{p['tool_name']}" for p in pending[:3])
+        lines.append(f"- Pending Tickets: {tickets}")
 
     entities = state.get("saved_entities") or []
     if entities:
         ent_str = "; ".join(
             f"{e['alias']} ({e['type']}{':' + e['channel'] if e['channel'] else ''}) -> {e['target']}"
-            for e in entities[:8]
+            for e in entities[:6]
         )
-        lines.append(f"- Known Entities/Contacts: {ent_str}")
+        lines.append(f"- Known Contacts/Entities: {ent_str}")
 
     lines.append(
-        "- Tools for live state/control: use desktop_control(action='read_chat', target='WhatsApp::<ChatName>') to open & read "
-        "chats cleanly (NEVER use type_text with press_enter=True just to open a visible chat!), desktop_control(action='click_ui', "
-        "target='<App>::<Label>') to click UI buttons/chats, desktop_control(action='inspect_ui', target=...) for deeper UI elements, "
-        "desktop_control(action='scroll_ui', target='down') to scroll, desktop_control(action='force_quit_app', target=...) to force-quit "
-        "allowlisted frozen apps, or email_check for IMAP inbox search. Never guess unlisted app names when voice input sounds garbled; ask to clarify."
+        "- Execution Plan: for chats use desktop_control(action='read_chat', target='WhatsApp::<Chat>') or click_ui/inspect_ui; "
+        "for unlisted/garbled app names ask to clarify rather than guessing."
     )
 
     untrusted_parts: list[str] = []
     front_win = str(state.get("frontmost_window") or "").strip()
     if front_win:
-        untrusted_parts.append(f"frontmost_window={front_win}")
+        untrusted_parts.append(f"window={front_win}")
     active_url = str(state.get("active_url") or "").strip()
     if active_url:
-        untrusted_parts.append(f"active_browser_url={active_url}")
+        untrusted_parts.append(f"url={active_url}")
     ui_items = [str(u) for u in (state.get("ui_elements") or []) if str(u).strip()]
     if ui_items:
-        untrusted_parts.append("visible_ui_elements=" + " | ".join(ui_items[:25]))
+        untrusted_parts.append("ui=" + " | ".join(ui_items[:12]))
 
     body = wrap_runtime_context_lines(lines)
     if untrusted_parts:

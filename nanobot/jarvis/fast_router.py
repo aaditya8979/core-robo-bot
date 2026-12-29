@@ -318,10 +318,10 @@ def match_fast_path(
 def select_top_k_tool_names(
     user_text: str,
     *,
-    max_tools: int = 8,
+    max_tools: int = 5,
     extra_tools: Iterable[str] | None = None,
 ) -> list[str]:
-    """Select only the minimal 4-8 relevant tools per turn to protect 3B-7B KV cache."""
+    """Select only the minimal 2-5 relevant tools per turn to minimize LLM input tokens."""
     low = (user_text or "").lower()
     selected: list[str] = []
 
@@ -336,14 +336,47 @@ def select_top_k_tool_names(
     if any(k in low for k in ("meet", "zoom", "teams", "call", "attend", "join", "standup", "notes", "schedule", "remind")):
         add("meeting_worker")
         add("cron")
-    if any(k in low for k in ("mail", "gmail", "email", "inbox", "padh", "reply", "whatsapp", "message", "text", "bhej", "msg")):
+    if any(k in low for k in ("mail", "gmail", "email", "inbox", "padh", "unread")):
         add("email_check")
+    if any(k in low for k in ("send", "bhej", "reply", "forward", "dm", "text ", "message to")):
         add("message")
-        add("desktop_control")
         add("permission_confirm")
     if any(k in low for k in ("confirm", "approve", "reject", "ticket", "cancel", "pending")):
         add("permission_confirm")
-    if any(k in low for k in ("open", "launch", "focus", "youtube", "camera", "edge", "chrome", "type", "likh", "volume", "mute", "screenshot", "khol", "window")):
+    if any(
+        k in low
+        for k in (
+            "open",
+            "launch",
+            "focus",
+            "close",
+            "quit",
+            "force",
+            "whatsapp",
+            "youtube",
+            "camera",
+            "edge",
+            "chrome",
+            "comet",
+            "type",
+            "likh",
+            "volume",
+            "mute",
+            "screenshot",
+            "khol",
+            "window",
+            "screen",
+            "chat",
+            "summary",
+            "summarise",
+            "summarize",
+            "inspect",
+            "click",
+            "scroll",
+            "ui",
+            "app",
+        )
+    ):
         add("desktop_control")
     if any(k in low for k in ("file", "read", "write", "edit", "patch", "grep", "code", "workspace", "log", "folder")):
         add("read_file")
@@ -355,11 +388,12 @@ def select_top_k_tool_names(
     if any(k in low for k in ("search", "google", "website", "url", "browse", "link", "http")):
         add("web_search")
         add("web_fetch")
-    if any(k in low for k in ("shell", "command", "script", "process", "terminal", "status", "powershell")):
+    if any(k in low for k in ("shell", "command", "script", "process", "terminal", "status", "powershell", "exec")):
         add("exec")
         add("list_exec_sessions")
+        add("permission_confirm")
 
-    for fallback in ("desktop_control", "message", "permission_confirm", "read_file", "web_search", "meeting_worker"):
+    for fallback in ("desktop_control", "permission_confirm"):
         add(fallback)
 
     return selected[:max_tools]

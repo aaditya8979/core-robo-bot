@@ -8,6 +8,7 @@ import ntpath
 import re
 import sqlite3
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -24,7 +25,7 @@ from nanobot.jarvis.fast_router import (
     match_deictic_app_action,
     match_fast_path,
 )
-from nanobot.jarvis.live_context import collect_live_desktop_state
+from nanobot.jarvis.live_context import collect_live_desktop_state, probe_accessibility_permissions
 from nanobot.security.permission_gate import GateStatus, PermissionGate
 
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
@@ -150,6 +151,17 @@ _HINDI_EMAIL_REPLY_RE = re.compile(
     rf"{_TARGET_PAT}"
     rf"\s+ko\s+(?:ek\s+)?(?:reply|jawab|message)\s+(?:bhej(?:o|\s*do)|kar\s*do|do)(?:\s+(?:ki|that))?\s*[:\-]?\s*(?P<body>.+)$",
     re.IGNORECASE | re.DOTALL,
+)
+_CHAT_READ_SUMMARY_RE = re.compile(
+    r"(?:check|read|open|show|fetch|get|summari[sz]e|summary\s+of)\s+"
+    r"(?:for\s+)?(?:the\s+|all\s+|recent\s+|latest\s+)*(?:chat|messages?|conversation)\s*"
+    r"(?:summary\s+(?:of|for)\s+|from\s+|of\s+|in\s+|with\s+)?"
+    r"(?P<target>[A-Za-z0-9._'\- ]{2,48}?)"
+    r"(?:\s+(?:on|in)\s+(?P<app>whatsapp|messages|slack|discord|teams))?"
+    r"(?:\s+(?:and\s+(?:summari[sz]e|summarize)|chat|for\s+me|please|right\s+now))*[.?!]*$"
+    r"|^(?:whatsapp|messages|slack)\s+(?:pe|par|in|on)\s+(?P<h_target>[A-Za-z0-9._'\- ]{2,40}?)\s+"
+    r"(?:ke|ka|ki)\s+(?:messages?|chat)\s+(?:check|padh(?:o)?|dekho|summari[sz]e)",
+    re.IGNORECASE,
 )
 
 
@@ -791,6 +803,7 @@ class CognitiveSupervisor:
         tools: Any,
         profile: DesktopProfile | None = None,
         fast_path_enabled: bool = True,
+        micro_summarize: Callable[[str, str], Awaitable[str | None]] | None = None,
     ) -> tuple[bool, str | None, str]:
         """Handle Cat-1 fast path, Pre-LLM ambiguity gate, and deterministic Cat-2 workflows."""
         # 1. Category 1 (<10ms, 0 LLM) with safe transient startup retry
@@ -941,6 +954,68 @@ class CognitiveSupervisor:
                         "cat2_workflow",
                     )
                 return True, f"Processed email check for {matched_from}: {stage_res.split('[Consider', 1)[0][:200]}", "cat2_workflow"
+
+        # 5. Deterministic Cat-2 State Machine C: Accessibility pre-flight + read_chat + minimal micro-summary
+        m_chat = _CHAT_READ_SUMMARY_RE.search((user_text or "").strip())
+        if m_chat and tools.has("desktop_control"):
+            raw_target = (m_chat.groupdict().get("target") or m_chat.groupdict().get("h_target") or "").strip()
+            raw_target = re.sub(
+                r"\b(?:whatsapp|messages|chat|please|and\s+summari[sz]e|summari[sz]e(?:\s+it)?(?:\s+to\s+me)?|for\s+me)\b",
+                " ",
+                raw_target,
+                flags=re.IGNORECASE,
+            )
+            chat_target = re.sub(r"\s+", " ", raw_target).strip(" .,:;?!'\"")
+            if chat_target and chat_target.lower() not in ("it", "this", "that", "here"):
+                perms = await asyncio.to_thread(probe_accessibility_permissions)
+                if perms.get("accessibility") is False:
+                    return (
+                        True,
+                        "macOS Accessibility permission is disabled for this host app, so I cannot read inside WhatsApp. "
+                        "Enable Accessibility in System Settings -> Privacy & Security -> Accessibility.",
+                        "cat2_permission_blocked",
+                    )
+                app_name = (m_chat.groupdict().get("app") or "WhatsApp").strip()
+                if "slack" in (user_text or "").lower():
+                    app_name = "Slack"
+                elif "discord" in (user_text or "").lower():
+                    app_name = "Discord"
+                elif "messages app" in (user_text or "").lower():
+                    app_name = "Messages"
+
+                chat_res = str(
+                    await tools.execute(
+                        "desktop_control",
+                        {"action": "read_chat", "target": f"{app_name}::{chat_target}"},
+                    )
+                )
+                chat_json = TurnLedger._try_parse_json(chat_res.split("\n\n[Consider this result", 1)[0])
+                if is_tool_error_result(chat_res) or not (chat_json and chat_json.get("ok")):
+                    err_msg = (chat_json or {}).get("error_message") or chat_res.split("[Consider", 1)[0][:220]
+                    return True, f"Could not read {chat_target} in {app_name}: {err_msg}", "cat2_workflow_error"
+
+                evidence_obj = TurnLedger._try_parse_json(str(chat_json.get("evidence") or "")) or {}
+                opened_chat = str(evidence_obj.get("opened_chat") or chat_target)
+                untrusted_blob = str(evidence_obj.get("untrusted_messages") or "").strip()
+                msg_count = int(evidence_obj.get("message_count") or 0)
+                if not untrusted_blob:
+                    return True, f"Opened {opened_chat} in {app_name}, but no readable messages were found on screen.", "cat2_chat_empty"
+                want_summary = bool(re.search(r"\b(?:summari[sz]e|summary|gist|tl;?dr)\b", user_text or "", re.IGNORECASE))
+                if micro_summarize is not None and (want_summary or msg_count >= 2):
+                    summary = await micro_summarize(user_text, untrusted_blob)
+                    if summary and summary.strip():
+                        return True, summary.strip(), "cat2_chat_micro_summary"
+
+                # Zero-LLM fallback formatting of extracted messages
+                inner = untrusted_blob.split("\n", 1)[-1].rsplit("\n", 1)[0] if "<UNTRUSTED_DATA" in untrusted_blob else untrusted_blob
+                try:
+                    items = json.loads(inner)
+                except Exception:
+                    items = None
+                if isinstance(items, list) and items:
+                    bullets = "\n".join(f"- {str(x)[:260]}" for x in items[-6:])
+                    return True, f"Latest messages in {opened_chat} ({app_name}):\n{bullets}", "cat2_chat_read"
+                return True, f"Opened {opened_chat} in {app_name}.", "cat2_chat_read"
 
         return False, None, ""
 

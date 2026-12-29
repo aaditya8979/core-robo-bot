@@ -18,6 +18,7 @@ from nanobot.execution.verifier import PostConditionVerifier, VerifiedReceipt
 from nanobot.jarvis.desktop_profile import DesktopProfile
 from nanobot.jarvis.live_context import (
     collect_live_desktop_state,
+    discover_installed_apps,
     format_live_desktop_context,
     invalidate_live_desktop_cache,
     probe_live_ui_state,
@@ -221,13 +222,17 @@ class DesktopControlTool(Tool):
         chat_id = self._req_ctx.chat_id if self._req_ctx else "default"
         user_prompt = (self._req_ctx.original_user_text or "") if self._req_ctx else ""
 
+        extra_apps = list(self.profile.extra_allowed_apps)
+        if self._custom_launcher is None and self._system == "Darwin":
+            extra_apps.extend(discover_installed_apps(system_name=self._system).values())
+
         decision = self.permission_gate.evaluate(
             tool_name=self.name,
             args={"action": action, "target": target, "press_enter": press_enter},
             channel=channel,
             chat_id=chat_id,
             ticket_id=str(ticket_id) if ticket_id else None,
-            extra_allowed_apps=self.profile.extra_allowed_apps,
+            extra_allowed_apps=extra_apps,
         )
         if decision.status is GateStatus.DENIED:
             return ToolResult.error(decision.reason, error_code="PERMISSION_DENIED")
@@ -246,9 +251,10 @@ class DesktopControlTool(Tool):
             user_prompt=user_prompt,
             args={"action": action, "target": target, "press_enter": press_enter},
         )
+        max_ev = 4000 if action in ("inspect_ui", "read_chat") else 240
         if not receipt.ok:
-            return ToolResult.error(receipt.to_json(), error_code=receipt.error_code or "VERIFICATION_FAILED")
-        return receipt.to_json()
+            return ToolResult.error(receipt.to_json(max_evidence_chars=max_ev), error_code=receipt.error_code or "VERIFICATION_FAILED")
+        return receipt.to_json(max_evidence_chars=max_ev)
 
     def _execute_and_verify(self, action: str, target: str, press_enter: bool) -> VerifiedReceipt:
         if action == "get_frontmost_app":
