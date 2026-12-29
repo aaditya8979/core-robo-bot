@@ -6,13 +6,13 @@ import argparse
 import asyncio
 import json
 import re
-import socket
 import subprocess
 import sys
 import threading
 import time
 from contextlib import suppress
 from pathlib import Path
+from typing import Any
 
 from loguru import logger
 
@@ -33,7 +33,7 @@ from nanobot.jarvis.dual_llm_config import (
 from nanobot.jarvis.esp32_bridge import ESP32BridgeConfig, ESP32VoiceBridge, default_local_stt
 from nanobot.jarvis.fast_router import list_supported_fast_apps
 from nanobot.jarvis.jane_hud import make_jane_hud_server
-from nanobot.jarvis.local_voice import run_local_voice_client
+from nanobot.jarvis.local_voice import check_macos_tcc_readiness, run_local_voice_client
 from nanobot.jarvis.meeting_worker import MeetingWorkerQueue
 from nanobot.providers.factory import load_provider_snapshot
 from nanobot.security.permission_gate import PermissionGate
@@ -177,11 +177,13 @@ def _print_workspace_stats(workspace: Path) -> None:
     print(json.dumps(report, indent=2))
 
 
-def _port_open(host: str, port: int) -> bool:
+def _http_health_ok(url: str) -> bool:
+    import urllib.request
+
     try:
-        with socket.create_connection((host, port), timeout=1.0):
-            return True
-    except OSError:
+        with urllib.request.urlopen(url, timeout=1.5) as resp:
+            return resp.status == 200
+    except Exception:
         return False
 
 
@@ -195,10 +197,18 @@ def _run_terminal_activator(
     hands_free: bool,
 ) -> None:
     """Activate DualBrain (8088) + JarvisCore (8766) + Jane HUD (8767) and attach Terminal Voice HUD."""
+    tcc = check_macos_tcc_readiness()
+    print(f"[terminal] Host={tcc.get('host_app')} | TCC={json.dumps(tcc)}", flush=True)
+    log_dir = ws / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
     spawned: list[subprocess.Popen[bytes]] = []
+    log_handles: list[Any] = []
+    hud_srv: Any = None
     try:
-        if not _port_open("127.0.0.1", 8088):
+        if not _http_health_ok("http://127.0.0.1:8088/health"):
             print("[terminal] Starting DualBrain 7B MLX server on 127.0.0.1:8088...", flush=True)
+            db_log = (log_dir / "dual_brain.log").open("ab")
+            log_handles.append(db_log)
             proc = subprocess.Popen(
                 [
                     sys.executable,
@@ -214,17 +224,23 @@ def _run_terminal_activator(
                     "127.0.0.1",
                     "--port",
                     "8088",
-                ]
+                ],
+                stdout=db_log,
+                stderr=subprocess.STDOUT,
             )
             spawned.append(proc)
             deadline = time.time() + 45.0
-            while time.time() < deadline and not _port_open("127.0.0.1", 8088):
+            while time.time() < deadline and not _http_health_ok("http://127.0.0.1:8088/health"):
+                if proc.poll() is not None:
+                    raise RuntimeError(f"DualBrain server exited early (code={proc.returncode}); check {log_dir / 'dual_brain.log'}")
                 time.sleep(0.5)
         else:
             print("[terminal] DualBrain 7B (127.0.0.1:8088) already active — reusing.", flush=True)
 
-        if not _port_open("127.0.0.1", port):
+        if not _http_health_ok(f"http://127.0.0.1:{port}/health"):
             print(f"[terminal] Starting JarvisCore Brain + Whisper STT on 127.0.0.1:{port}...", flush=True)
+            jc_log = (log_dir / "jarvis_core.log").open("ab")
+            log_handles.append(jc_log)
             cmd = [
                 sys.executable,
                 "-u",
@@ -237,14 +253,17 @@ def _run_terminal_activator(
             ]
             if cfg_path is not None:
                 cmd.extend(["--config", str(cfg_path)])
-            spawned.append(subprocess.Popen(cmd))
+            proc = subprocess.Popen(cmd, stdout=jc_log, stderr=subprocess.STDOUT)
+            spawned.append(proc)
             deadline = time.time() + 20.0
-            while time.time() < deadline and not _port_open("127.0.0.1", port):
+            while time.time() < deadline and not _http_health_ok(f"http://127.0.0.1:{port}/health"):
+                if proc.poll() is not None:
+                    raise RuntimeError(f"JarvisCore bridge exited early (code={proc.returncode}); check {log_dir / 'jarvis_core.log'}")
                 time.sleep(0.3)
         else:
             print(f"[terminal] JarvisCore Bridge (127.0.0.1:{port}) already active — reusing.", flush=True)
 
-        if not _port_open("127.0.0.1", ui_port):
+        if not _http_health_ok(f"http://127.0.0.1:{ui_port}/health"):
             hud_srv = make_jane_hud_server(host="127.0.0.1", port=ui_port, ws_url=f"ws://127.0.0.1:{port}")
             threading.Thread(target=hud_srv.serve_forever, daemon=True).start()
             print(f"[terminal] Jane Web HUD also live at http://127.0.0.1:{ui_port}", flush=True)
@@ -258,9 +277,18 @@ def _run_terminal_activator(
             )
         )
     finally:
+        if hud_srv is not None:
+            hud_srv.shutdown()
+            hud_srv.server_close()
         for p in spawned:
             if p.poll() is None:
                 p.terminate()
+                try:
+                    p.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+        for fh in log_handles:
+            fh.close()
 
 
 def main() -> None:
@@ -274,6 +302,7 @@ def main() -> None:
     parser.add_argument("--show-audit", action="store_true", help="Print recent PermissionGate audit decisions and exit")
     parser.add_argument("--config", help="Path to nanobot/jarvis JSON config file")
     parser.add_argument("--terminal", action="store_true", help="One-command terminal activator: ensures 8088/8766/8767 are live and opens Terminal Jane HUD")
+    parser.add_argument("--doctor", action="store_true", help="Print macOS TCC permissions and local audio/model readiness diagnostics")
     parser.add_argument("--serve-brain", action="store_true", help="Run full AgentLoop Brain + ESP32 bridge daemon")
     parser.add_argument("--local-voice", action="store_true", help="Use local computer microphone & speaker instead of ESP32")
     parser.add_argument("--jane-ui", action="store_true", help="Serve visible 'Hey Jane' Wake-Word Voice HUD web UI")
@@ -313,6 +342,9 @@ def main() -> None:
         return
 
     ws = Path(args.workspace)
+    if args.doctor:
+        print(json.dumps(check_macos_tcc_readiness(), indent=2))
+        return
     if args.stats:
         _print_workspace_stats(ws)
         return

@@ -9,6 +9,7 @@ import re
 import sqlite3
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -16,7 +17,11 @@ from urllib.parse import unquote, urlparse
 from nanobot.agent.tools.base import ToolResult
 from nanobot.agent.tools.registry import is_tool_error_result
 from nanobot.jarvis.desktop_profile import DesktopProfile
-from nanobot.jarvis.fast_router import match_fast_path
+from nanobot.jarvis.fast_router import (
+    is_conversational_noop,
+    is_time_or_date_query,
+    match_fast_path,
+)
 from nanobot.security.permission_gate import GateStatus, PermissionGate
 
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
@@ -799,6 +804,24 @@ class CognitiveSupervisor:
                     raw = await tools.execute("desktop_control", {"action": "check_app_running", "target": target})
                 return True, self._format_cat1_reply(fast.args, raw), "cat1_fast"
 
+        # 1b. Pure greetings / Whisper silence noise / local clock queries avoid LLM hallucinations
+        noop_kind = is_conversational_noop(user_text)
+        if noop_kind == "greeting":
+            return (
+                True,
+                "Yes, I am listening and ready. Say 'Hey Jane' followed by a command like 'open YouTube' or 'mute volume'.",
+                "cat0_greeting",
+            )
+        if noop_kind == "noop":
+            return True, "Ready and listening.", "cat0_noop"
+        clock_kind = is_time_or_date_query(user_text)
+        if clock_kind == "time":
+            now = datetime.now()
+            return True, f"It is {now.strftime('%I:%M %p').lstrip('0')} on {now.strftime('%A, %d %B %Y')}.", "cat0_time"
+        if clock_kind == "date":
+            now = datetime.now()
+            return True, f"Today is {now.strftime('%A, %d %B %Y')}.", "cat0_date"
+
         # 2. Pre-LLM Ambiguity Gate (0 LLM) before guessing targets
         clarification = self._check_pre_llm_ambiguity(user_text)
         if clarification is not None:
@@ -917,6 +940,8 @@ class CognitiveSupervisor:
             return f"{action}: {ev}." if ev else f"Completed {action}."
         if action == "open_app":
             return f"Opened {target}."
+        if action == "close_app":
+            return f"Closed {target}."
         if action == "focus_window":
             return f"Focused {target}."
         if action == "open_url":

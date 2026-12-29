@@ -2,20 +2,28 @@
 
 from __future__ import annotations
 
+import array
 import asyncio
 import base64
+import io
 import json
+import math
 import re
 import tempfile
 import threading
 import time
+import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 import websockets
 
-from nanobot.jarvis.esp32_bridge import default_local_stt, pcm16_to_wav_bytes
+from nanobot.jarvis.esp32_bridge import (
+    _filter_whisper_hallucination,
+    default_local_stt,
+    pcm16_to_wav_bytes,
+)
 
 _WAKE_RE = re.compile(
     r"^(?:(?:hey|ok|okay|hi|hello|yo)\s+)*(?:jane|jain|jen|jayne)\b[\s,.:;!?-]*",
@@ -47,20 +55,30 @@ def parse_wake_utterance(transcript: str, *, awake: bool = False) -> dict[str, A
     return {"woke": False, "keep_awake": False, "command": ""}
 
 
-def _run_ws_text_command(ws_url: str, command: str) -> dict[str, Any]:
+def _run_ws_text_command(ws_url: str, command: str, *, total_timeout: float = 90.0) -> dict[str, Any]:
     """Send command to live JarvisCore WebSocket bridge and collect TTS reply + 16kHz PCM audio."""
 
     async def _send() -> dict[str, Any]:
         t0 = time.perf_counter()
-        async with websockets.connect(ws_url, open_timeout=8) as ws:
-            await ws.send(json.dumps({"type": "hello", "device_id": "jane_hud"}))
-            _ = await ws.recv()
-            await ws.send(json.dumps({"type": "text_command", "text": command}))
-            ack = json.loads(await ws.recv())
+        deadline = t0 + total_timeout
+        async with websockets.connect(
+            ws_url,
+            open_timeout=8,
+            close_timeout=2,
+            ping_interval=30,
+            ping_timeout=60,
+        ) as ws:
+            await asyncio.wait_for(ws.send(json.dumps({"type": "hello", "device_id": "jane_hud"})), timeout=5.0)
+            _ = await asyncio.wait_for(ws.recv(), timeout=5.0)
+            await asyncio.wait_for(ws.send(json.dumps({"type": "text_command", "text": command})), timeout=5.0)
+            ack = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
             reply_text = ""
             pcm_bytes = b""
             while True:
-                pkt = await asyncio.wait_for(ws.recv(), timeout=90.0)
+                remaining = deadline - time.perf_counter()
+                if remaining <= 0:
+                    raise TimeoutError("Timed out waiting for JarvisCore reply")
+                pkt = await asyncio.wait_for(ws.recv(), timeout=remaining)
                 if isinstance(pkt, bytes):
                     pcm_bytes = pkt
                     break
@@ -68,7 +86,7 @@ def _run_ws_text_command(ws_url: str, command: str) -> dict[str, Any]:
                 if obj.get("type") == "tts":
                     reply_text = str(obj.get("text") or "").strip()
                     try:
-                        nxt = await asyncio.wait_for(ws.recv(), timeout=5.0)
+                        nxt = await asyncio.wait_for(ws.recv(), timeout=15.0)
                         if isinstance(nxt, bytes):
                             pcm_bytes = nxt
                     except asyncio.TimeoutError:
@@ -86,12 +104,36 @@ def _run_ws_text_command(ws_url: str, command: str) -> dict[str, Any]:
     return asyncio.run(_send())
 
 
+def _wav_has_speech(wav_bytes: bytes, *, min_duration_ms: float = 180.0, min_rms: float = 180.0) -> bool:
+    if len(wav_bytes) <= 44:
+        return False
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            rate = wf.getframerate()
+            frames = wf.getnframes()
+            if rate <= 0 or (frames / rate) * 1000.0 < min_duration_ms:
+                return False
+            pcm = wf.readframes(frames)
+    except (wave.Error, EOFError):
+        return False
+    usable = len(pcm) - (len(pcm) % 2)
+    if usable <= 0:
+        return False
+    samples = array.array("h")
+    samples.frombytes(pcm[:usable])
+    rms = math.sqrt(sum(s * s for s in samples) / len(samples))
+    return rms >= min_rms
+
+
 def _transcribe_wav_bytes(wav_bytes: bytes) -> str:
+    if not _wav_has_speech(wav_bytes):
+        return ""
+
     async def _go() -> str:
         with tempfile.TemporaryDirectory(prefix="jane_hud_stt_") as td:
             p = Path(td) / "mic.wav"
             p.write_bytes(wav_bytes)
-            return await default_local_stt(p)
+            return _filter_whisper_hallucination(await default_local_stt(p))
 
     return asyncio.run(_go())
 
@@ -332,13 +374,22 @@ JANE_HUD_HTML = r"""<!DOCTYPE html>
     let running = false;
     let awake = false;
     let speaking = false;
+    let flushing = false;
     let audioCtx = null;
     let mediaStream = null;
     let processor = null;
     let chunks = [];
     let isSpeech = false;
+    let speechFrames = 0;
     let silenceCount = 0;
     let sampleRate = 16000;
+
+    function resetVadBuffer() {
+      chunks = [];
+      isSpeech = false;
+      speechFrames = 0;
+      silenceCount = 0;
+    }
 
     function setHudState(state, statusMsg, orbText) {
       document.body.setAttribute("data-state", state);
@@ -391,6 +442,7 @@ JANE_HUD_HTML = r"""<!DOCTYPE html>
     async function playWavBase64(b64) {
       if (!b64) return;
       speaking = true;
+      resetVadBuffer();
       setHudState("speaking", "Jane Speaking...", "SPEAKING");
       try {
         const raw = atob(b64);
@@ -416,6 +468,8 @@ JANE_HUD_HTML = r"""<!DOCTYPE html>
     }
 
     async function handleAudioFlush(samples) {
+      if (flushing) return;
+      flushing = true;
       const wav = encodeWav16k(samples, sampleRate);
       setHudState("thinking", "Processing speech...", "THINKING");
       try {
@@ -441,9 +495,11 @@ JANE_HUD_HTML = r"""<!DOCTYPE html>
         }
       } catch (err) {
         appendLog("System", "Audio error: " + String(err));
-      }
-      if (running) {
-        setHudState(awake ? "awake" : "standby", awake ? "Jane Awake — Speak Command" : "Listening for 'Hey Jane'", awake ? "LISTENING" : "HEY JANE");
+      } finally {
+        flushing = false;
+        if (running && !speaking) {
+          setHudState(awake ? "awake" : "standby", awake ? "Jane Awake — Speak Command" : "Listening for 'Hey Jane'", awake ? "LISTENING" : "HEY JANE");
+        }
       }
     }
 
@@ -465,6 +521,7 @@ JANE_HUD_HTML = r"""<!DOCTYPE html>
     async function toggleMic() {
       if (running) {
         running = false;
+        resetVadBuffer();
         if (processor) processor.disconnect();
         if (mediaStream) mediaStream.getTracks().forEach((t) => t.stop());
         if (audioCtx) await audioCtx.close();
@@ -485,7 +542,7 @@ JANE_HUD_HTML = r"""<!DOCTYPE html>
         setHudState("standby", "Listening for 'Hey Jane'", "HEY JANE");
 
         processor.onaudioprocess = (ev) => {
-          if (!running || speaking) return;
+          if (!running || speaking || flushing) return;
           const inp = ev.inputBuffer.getChannelData(0);
           drawWave(inp);
           let sum = 0;
@@ -493,20 +550,23 @@ JANE_HUD_HTML = r"""<!DOCTYPE html>
           const rms = Math.sqrt(sum / inp.length);
           if (rms > 0.018) {
             isSpeech = true;
+            speechFrames++;
             silenceCount = 0;
             chunks.push(new Float32Array(inp));
           } else if (isSpeech) {
             chunks.push(new Float32Array(inp));
             silenceCount++;
             if (silenceCount >= 5) {
-              const total = chunks.reduce((a, c) => a + c.length, 0);
-              const merged = new Float32Array(total);
-              let off = 0;
-              for (const c of chunks) { merged.set(c, off); off += c.length; }
-              chunks = [];
-              isSpeech = false;
-              silenceCount = 0;
-              handleAudioFlush(merged);
+              const hadSpeech = speechFrames >= 2;
+              const captured = chunks;
+              resetVadBuffer();
+              if (hadSpeech) {
+                const total = captured.reduce((a, c) => a + c.length, 0);
+                const merged = new Float32Array(total);
+                let off = 0;
+                for (const c of captured) { merged.set(c, off); off += c.length; }
+                handleAudioFlush(merged);
+              }
             }
           }
         };
@@ -587,6 +647,28 @@ def make_jane_hud_server(
                 return
             self._send(404, b'{"error":"not found"}', "application/json")
 
+        def _exec_ws(self, cmd: str, out: dict[str, Any]) -> None:
+            if not ws_lock.acquire(timeout=10.0):
+                self._send(503, b'{"ok":false,"error":"bridge busy"}', "application/json")
+                return
+            try:
+                out.update(_run_ws_text_command(ws_url, cmd))
+                self._send(200, json.dumps(out, ensure_ascii=False).encode("utf-8"), "application/json")
+            except (TimeoutError, asyncio.TimeoutError):
+                self._send(
+                    504,
+                    json.dumps({**out, "ok": False, "error": "JarvisCore WebSocket timeout"}).encode("utf-8"),
+                    "application/json",
+                )
+            except (websockets.WebSocketException, OSError) as exc:
+                self._send(
+                    502,
+                    json.dumps({**out, "ok": False, "error": str(exc)}).encode("utf-8"),
+                    "application/json",
+                )
+            finally:
+                ws_lock.release()
+
         def do_POST(self) -> None:  # noqa: N802
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(length) if length > 0 else b""
@@ -596,8 +678,8 @@ def make_jane_hud_server(
                 parsed = parse_wake_utterance(transcript, awake=awake)
                 out: dict[str, Any] = {"transcript": transcript, **parsed}
                 if parsed["command"]:
-                    with ws_lock:
-                        out.update(_run_ws_text_command(ws_url, parsed["command"]))
+                    self._exec_ws(parsed["command"], out)
+                    return
                 self._send(200, json.dumps(out, ensure_ascii=False).encode("utf-8"), "application/json")
                 return
 
@@ -613,8 +695,8 @@ def make_jane_hud_server(
                 cmd = parsed["command"] or (text if not parsed["woke"] else "")
                 out = {"transcript": text, "woke": True, "keep_awake": parsed["keep_awake"], "command": cmd}
                 if cmd:
-                    with ws_lock:
-                        out.update(_run_ws_text_command(ws_url, cmd))
+                    self._exec_ws(cmd, out)
+                    return
                 self._send(200, json.dumps(out, ensure_ascii=False).encode("utf-8"), "application/json")
                 return
 

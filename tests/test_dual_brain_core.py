@@ -131,12 +131,17 @@ def test_hermes_tool_call_parsing_and_dual_brain_http_swap(tmp_path: Path) -> No
         router_weights={"w": mx.ones((4, 4), dtype=mx.float16)},
         takeover_weights={"w": mx.full((4, 4), 2.0, dtype=mx.float16)},
     )
-    # Monkeypatch mlx_lm.generate cleanly for unit HTTP test
+    # Monkeypatch mlx_lm.stream_generate cleanly for unit HTTP test + loop cutoff check
+    from types import SimpleNamespace
+
     import mlx_lm
 
-    orig_gen = mlx_lm.generate
+    orig_stream = mlx_lm.stream_generate
     try:
-        mlx_lm.generate = lambda *_a, **_kw: '<tool_call>\n{"name": "desktop_control", "arguments": {"action": "open_app", "target": "YouTube"}}\n</tool_call>'
+        mlx_lm.stream_generate = lambda *_a, **_kw: iter([
+            SimpleNamespace(text='<tool_call>\n{"name": "desktop_control", "arguments": {"action": "open_app", "target": "YouTube"}}\n</tool_call>'),
+            SimpleNamespace(text='\n<tool_call>\n{"name": "desktop_control", "arguments": {"action": "volume_up"}}\n</tool_call>'),
+        ])
         srv = make_dual_brain_http_server(engine, host="127.0.0.1", port=0)
         port = srv.server_address[1]
         t = threading.Thread(target=srv.serve_forever, daemon=True)
@@ -151,6 +156,7 @@ def test_hermes_tool_call_parsing_and_dual_brain_http_swap(tmp_path: Path) -> No
                     json={"messages": [{"role": "user", "content": "Open YouTube"}]},
                 ).json()
                 assert r1["jarvis_meta"]["active_head"] == "router"
+                assert len(r1["choices"][0]["message"]["tool_calls"]) == 1
                 assert r1["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "desktop_control"
 
                 r2 = client.post(
@@ -172,7 +178,7 @@ def test_hermes_tool_call_parsing_and_dual_brain_http_swap(tmp_path: Path) -> No
             srv.shutdown()
             srv.server_close()
     finally:
-        mlx_lm.generate = orig_gen
+        mlx_lm.stream_generate = orig_stream
 
 
 def test_steered_model_proxy_preserves_nested_lora_paths_and_depth_specialization() -> None:

@@ -122,7 +122,7 @@ class DesktopControlTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Execute safe cross-platform OS actions (open allowlisted apps like YouTube/WhatsApp/Gmail/Camera/Chrome/Edge, "
+            "Execute safe cross-platform OS actions (open/close allowlisted apps like YouTube/WhatsApp/Gmail/Camera/Chrome/Edge, "
             "open https URLs, focus_window, check_app_running, get_frontmost_app, volume_up/volume_down/mute, "
             "screenshot, or type_text) and return a VerifiedReceipt confirming real execution."
         )
@@ -136,6 +136,7 @@ class DesktopControlTool(Tool):
                     "type": "string",
                     "enum": [
                         "open_app",
+                        "close_app",
                         "open_url",
                         "focus_window",
                         "check_app_running",
@@ -209,7 +210,7 @@ class DesktopControlTool(Tool):
         if action == "get_frontmost_app":
             return self.verifier.probe_frontmost_app()
 
-        if action in ("check_app_running", "open_app", "focus_window", "open_url") and not target:
+        if action in ("check_app_running", "open_app", "close_app", "focus_window", "open_url") and not target:
             return VerifiedReceipt(
                 ok=False,
                 tool_name=self.name,
@@ -222,6 +223,12 @@ class DesktopControlTool(Tool):
 
         if action == "check_app_running":
             return self.verifier.verify_app_running(target, action="check_app_running")
+
+        if action == "close_app":
+            rc, out = self._close_app_cmd(target)
+            return self.verifier.verify_command_receipt(
+                tool_name=self.name, action=action, return_code=rc, stdout_text=out or f"closed {target}"
+            )
 
         if action in ("open_app", "focus_window"):
             key = target.lower()
@@ -314,6 +321,21 @@ class DesktopControlTool(Tool):
         cmd_target = self.profile.resolve_app_command("Linux", target)
         parts = shlex.split(cmd_target)
         return self._run_cmd(parts if parts else ["xdg-open", target])
+
+    def _close_app_cmd(self, target: str) -> tuple[int, str]:
+        if self._system == "Darwin":
+            app = self.profile.resolve_app_command("Darwin", target)
+            escaped = app.replace("\\", "\\\\").replace('"', '\\"')
+            return self._run_cmd(["osascript", "-e", f'tell application "{escaped}" to quit'])
+        if self._system == "Windows":
+            cmd_target = self.profile.resolve_app_command("Windows", target)
+            ps = "Stop-Process -Name $env:NANOBOT_TARGET_APP -ErrorAction SilentlyContinue"
+            return self._run_cmd(
+                ["powershell", "-NoProfile", "-Command", ps],
+                env={"NANOBOT_TARGET_APP": Path(cmd_target).stem},
+            )
+        cmd_target = self.profile.resolve_app_command("Linux", target)
+        return self._run_cmd(["pkill", "-x", Path(cmd_target).name])
 
     def _focus_window_cmd(self, target: str) -> tuple[int, str]:
         if self._system == "Darwin":

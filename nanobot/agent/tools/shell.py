@@ -114,6 +114,10 @@ def _exec_parameters(config: ExecToolConfig) -> dict[str, Any]:
             maximum=MAX_OUTPUT_CHARS,
             nullable=True,
         ),
+        ticket_id=StringSchema(
+            "Optional verified Tier-2 confirmation ticket if previously requested.",
+            nullable=True,
+        ),
     )
 
 

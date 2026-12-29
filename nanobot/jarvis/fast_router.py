@@ -18,33 +18,84 @@ class FastPathCommand:
     matched_rule: str
 
 
-_OPEN_VERBS = r"(?:open|launch|start|kholo|khol|chalu\s+karo?|chalao|run)"
+_OPEN_VERBS = (
+    r"(?:open|or\s+fun|ofen|launch|start|kholo|khol|kolho|kolo|khulo|kholu|"
+    r"khol\s+do|chalu\s+(?:karo?|kar\s+do)|chalao|run)"
+)
+_CLOSE_VERBS = (
+    r"(?:close|quit|exit|bandh?\s+(?:karo?|kar\s+do)|band\s+kar|kill)"
+)
 
-_APP_PATTERNS: tuple[tuple[re.Pattern[str], str, str], ...] = (
-    (re.compile(rf"\b{_OPEN_VERBS}\s+(?:youtube|yt)\b|\b(?:youtube|yt)\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "YouTube"),
-    (re.compile(rf"\b{_OPEN_VERBS}\s+camera\b|\bcamera\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Camera"),
-    (re.compile(rf"\b{_OPEN_VERBS}\s+whatsapp\b|\bwhatsapp\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "WhatsApp"),
-    (re.compile(rf"\b{_OPEN_VERBS}\s+gmail\b|\bgmail\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Gmail"),
-    (re.compile(rf"\b{_OPEN_VERBS}\s+(?:chrome|browser)\b|\b(?:chrome|browser)\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Google Chrome"),
-    (re.compile(rf"\b{_OPEN_VERBS}\s+safari\b|\bsafari\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Safari"),
-    (re.compile(rf"\b{_OPEN_VERBS}\s+spotify\b|\bspotify\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Spotify"),
-    (re.compile(rf"\b{_OPEN_VERBS}\s+notes\b|\bnotes\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Notes"),
-    (re.compile(rf"\b{_OPEN_VERBS}\s+(?:vscode|vs\s*code)\b|\b(?:vscode|vs\s*code)\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Visual Studio Code"),
-    (re.compile(rf"\b{_OPEN_VERBS}\s+slack\b|\bslack\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Slack"),
-    (re.compile(rf"\b{_OPEN_VERBS}\s+zoom\b|\bzoom\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Zoom"),
-    (re.compile(rf"\b{_OPEN_VERBS}\s+discord\b|\bdiscord\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Discord"),
-    (re.compile(rf"\b{_OPEN_VERBS}\s+(?:microsoft\s+)?teams\b|\b(?:microsoft\s+)?teams\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Teams"),
-    (re.compile(rf"\b{_OPEN_VERBS}\s+notion\b|\bnotion\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Notion"),
-    (re.compile(rf"\b{_OPEN_VERBS}\s+obsidian\b|\bobsidian\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Obsidian"),
-    (re.compile(rf"\b{_OPEN_VERBS}\s+finder\b|\bfinder\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Finder"),
-    (re.compile(rf"\b{_OPEN_VERBS}\s+terminal\b|\bterminal\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Terminal"),
-    (re.compile(rf"\b{_OPEN_VERBS}\s+calendar\b|\bcalendar\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Calendar"),
-    (re.compile(rf"\b{_OPEN_VERBS}\s+calculator\b|\bcalculator\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Calculator"),
-    (re.compile(rf"\b{_OPEN_VERBS}\s+(?:edge|microsoft\s+edge)\b|\b(?:edge|microsoft\s+edge)\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Edge"),
-    (re.compile(rf"\b{_OPEN_VERBS}\s+(?:explorer|files)\b|\b(?:explorer|files)\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Explorer"),
-    (re.compile(rf"\b{_OPEN_VERBS}\s+notepad\b|\bnotepad\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Notepad"),
-    (re.compile(rf"\b{_OPEN_VERBS}\s+powershell\b|\bpowershell\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "PowerShell"),
-    (re.compile(rf"\b{_OPEN_VERBS}\s+settings\b|\bsettings\s+{_OPEN_VERBS}\b", re.IGNORECASE), "open_app", "Settings"),
+_APP_SPECS: tuple[tuple[str, str, bool], ...] = (
+    (r"(?:youtube|you\s+tube|yt)", "YouTube", False),
+    (r"(?:camera|photo\s+booth)", "Camera", True),
+    (r"whatsapp", "WhatsApp", True),
+    (r"gmail", "Gmail", False),
+    (r"(?:chrome|google\s+chrome|browser)", "Google Chrome", True),
+    (r"safari", "Safari", True),
+    (r"comet", "Comet", True),
+    (r"spotify", "Spotify", True),
+    (r"notes", "Notes", True),
+    (r"(?:vscode|vs\s*code)", "Visual Studio Code", True),
+    (r"slack", "Slack", True),
+    (r"zoom", "Zoom", True),
+    (r"discord", "Discord", True),
+    (r"(?:microsoft\s+)?teams", "Teams", True),
+    (r"notion", "Notion", True),
+    (r"obsidian", "Obsidian", True),
+    (r"finder", "Finder", True),
+    (r"terminal", "Terminal", True),
+    (r"calendar", "Calendar", True),
+    (r"calculator", "Calculator", True),
+    (r"(?:edge|microsoft\s+edge)", "Edge", True),
+    (r"(?:explorer|files)", "Explorer", True),
+    (r"notepad", "Notepad", True),
+    (r"powershell", "PowerShell", True),
+    (r"(?:system\s+)?settings", "Settings", True),
+    (r"mail", "Mail", True),
+    (r"facetime", "FaceTime", True),
+    (r"photos", "Photos", True),
+    (r"reminders", "Reminders", True),
+    (r"music", "Music", True),
+    (r"preview", "Preview", True),
+    (r"textedit", "TextEdit", True),
+    (r"activity\s+monitor", "Activity Monitor", True),
+    (r"docker", "Docker", True),
+    (r"keynote", "Keynote", True),
+    (r"pages", "Pages", True),
+    (r"gemini", "Gemini", True),
+    (r"antigravity(?:\s+ide)?", "Antigravity IDE", True),
+)
+
+_APP_PATTERNS: tuple[tuple[re.Pattern[str], str, str], ...] = tuple(
+    [
+        (
+            re.compile(
+                rf"\b{_OPEN_VERBS}\s+{alias}\b|\b{alias}\s+{_OPEN_VERBS}\b",
+                re.IGNORECASE,
+            ),
+            "open_app",
+            canonical,
+        )
+        for alias, canonical, _ in _APP_SPECS
+    ]
+    + [
+        (
+            re.compile(
+                rf"\b{_CLOSE_VERBS}\s+{alias}\b|\b{alias}\s+{_CLOSE_VERBS}\b",
+                re.IGNORECASE,
+            ),
+            "close_app",
+            canonical,
+        )
+        for alias, canonical, allow_close in _APP_SPECS
+        if allow_close
+    ]
+)
+
+_ARTICLE_BETWEEN_VERB_RE = re.compile(
+    rf"\b({_OPEN_VERBS}|{_CLOSE_VERBS})\s+(?:the|my|this|that|a|an|app)\s+",
+    re.IGNORECASE,
 )
 
 _MULTI_STEP_HINTS = re.compile(
@@ -54,10 +105,31 @@ _MULTI_STEP_HINTS = re.compile(
 _NEGATION_RE = re.compile(r"\b(?:don'?t|do\s+not|never|not|mat)\b", re.IGNORECASE)
 
 _FILLER_PREFIX = re.compile(
-    r"^(?:(?:ok|hey|hi)\s+)?(?:(?:jarvis|jane|jain|hey\s+jarvis|hey\s+jane|please|pls|zara|bhai|yaar)[,\s]+)+",
+    r"^(?:(?:ok(?:ay)?|hey|hi|hello)[,\s]+)*(?:(?:jarvis|jarvish|jervish|jane|jain|jen|jayne|please|pls|zara|bhai|yaar)[,\s]+)+"
+    r"|^(?:ok(?:ay)?|hey|hi|hello)[,\s]+",
     re.IGNORECASE,
 )
-_FILLER_SUFFIX = re.compile(r"(?:\s+(?:please|pls|na|yaar|bhai))+[!?.]*$|[!?.]+$", re.IGNORECASE)
+_FILLER_SUFFIX = re.compile(
+    r"(?:[,\s]+(?:please|pls|na|yaar|bhai))+[,!?.]*$|[,!?.]+$",
+    re.IGNORECASE,
+)
+_CONVERSATIONAL_NOOP_RE = re.compile(
+    r"^(?:thank\s+you(?:\s+(?:very\s+much|so\s+much|for\s+watching))?|thanks(?:\s+a\s+lot)?|"
+    r"bye(?:-bye)?|goodbye|you|okay|ok|hello|hi|hey|"
+    r"what'?s\s+up|how\s+are\s+you|are\s+you\s+(?:there|listening|awake|online))[\s,!?.]*$",
+    re.IGNORECASE,
+)
+_TIME_QUERY_RE = re.compile(
+    r"^(?:what(?:'s|\s+is)\s+the\s+(?:current\s+)?time(?:\s+(?:right\s+now|now|please))?|"
+    r"what\s+time\s+is\s+it(?:\s+(?:right\s+now|now))?|tell\s+me\s+the\s+time|"
+    r"time\s+(?:kya\s+hai|batao|please)|kitne\s+baje\s+hai[n]?|samay\s+kya\s+hai)[\s,!?.]*$",
+    re.IGNORECASE,
+)
+_DATE_QUERY_RE = re.compile(
+    r"^(?:what(?:'s|\s+is)\s+(?:the\s+|today'?s\s+)date|which\s+day\s+is\s+(?:it|today)|"
+    r"what\s+day\s+is\s+(?:it|today)|aaj\s+(?:kya\s+din|kaun\s+sa\s+din|ki\s+tarikh)\s+hai)[\s,!?.]*$",
+    re.IGNORECASE,
+)
 
 
 _URL_OPEN_RE = re.compile(rf"^(?:{_OPEN_VERBS})\s+(https?://\S+)$", re.IGNORECASE)
@@ -65,9 +137,36 @@ _URL_OPEN_RE = re.compile(rf"^(?:{_OPEN_VERBS})\s+(https?://\S+)$", re.IGNORECAS
 
 def _normalize_fast_query(user_text: str) -> str:
     cleaned = (user_text or "").strip()
-    cleaned = _FILLER_PREFIX.sub("", cleaned).strip()
-    cleaned = _FILLER_SUFFIX.sub("", cleaned).strip()
+    for _ in range(3):
+        prev = cleaned
+        cleaned = _FILLER_PREFIX.sub("", cleaned).strip()
+        cleaned = _FILLER_SUFFIX.sub("", cleaned).strip()
+        if cleaned == prev:
+            break
     return cleaned
+
+
+def is_conversational_noop(user_text: str) -> str | None:
+    """Return 'noop' for Whisper silence hallucinations or 'greeting' for pure status chatter."""
+    raw = (user_text or "").strip()
+    if not raw or not _CONVERSATIONAL_NOOP_RE.match(raw):
+        return None
+    low = raw.lower()
+    if any(k in low for k in ("what's up", "how are you", "listening", "awake", "there", "online", "hello", "hi", "hey")):
+        return "greeting"
+    return "noop"
+
+
+def is_time_or_date_query(user_text: str) -> str | None:
+    """Return 'time' or 'date' for pure clock queries that need 0 LLM tokens."""
+    cleaned = _normalize_fast_query(user_text)
+    if not cleaned:
+        return None
+    if _TIME_QUERY_RE.match(cleaned):
+        return "time"
+    if _DATE_QUERY_RE.match(cleaned):
+        return "date"
+    return None
 
 
 def match_fast_path(
@@ -117,19 +216,24 @@ def match_fast_path(
             except re.error:
                 continue
 
+    # Strip intra-clause Whisper punctuation cleanly after URL check
+    text = re.sub(r"[,;]+|\.(?=\s|$)", " ", text)
+    text = _ARTICLE_BETWEEN_VERB_RE.sub(r"\1 ", text)
+    text = re.sub(r"\s+", " ", text).strip()
     if len(text) > 80:
         return None
 
     low = text.lower()
-    if re.search(r"\b(?:mute|awaa?z\s+band|chup\s+ho\s+ja)\b", low):
+    awaz = r"(?:aa?w|av)aa?[zj]"
+    if re.search(rf"\b(?:mute|{awaz}\s+bandh?|{awaz}\s+bund|chup\s+ho\s+ja)\b", low):
         return FastPathCommand("desktop_control", {"action": "mute"}, "cat1", "mute")
-    if re.search(r"\b(?:volume\s+up|awaa?z\s+badhao|awaa?z\s+tej(?:\s+karo)?)\b", low):
+    if re.search(rf"\b(?:volume\s+up|{awaz}\s+(?:badhao|badao|badha\s+do|tej(?:\s+karo?)?))\b", low):
         return FastPathCommand("desktop_control", {"action": "volume_up"}, "cat1", "volume_up")
-    if re.search(r"\b(?:volume\s+down|awaa?z\s+kam(?:\s+karo)?|awaa?z\s+dheemi(?:\s+karo)?)\b", low):
+    if re.search(rf"\b(?:volume\s+down|{awaz}\s+(?:kam|kum)(?:\s+(?:karo?|kar\s+do|karde))?|{awaz}\s+dheemi(?:\s+karo?)?)\b", low):
         return FastPathCommand("desktop_control", {"action": "volume_down"}, "cat1", "volume_down")
     if re.search(r"\b(?:gaana\s+chalao|play\s+spotify)\b", low):
         return FastPathCommand("desktop_control", {"action": "open_app", "target": "Spotify"}, "cat1", "open_app:Spotify")
-    if re.search(r"\b(?:take\s+a?\s*screenshot|screen\s*shot\s+lo)\b", low):
+    if re.search(r"\b(?:(?:take|capture)\s+(?:a\s+)?screen\s*shot|screen\s*shot\s+(?:lo|lelo|le\s+lo|kheecho))\b", low):
         return FastPathCommand("desktop_control", {"action": "screenshot"}, "cat1", "screenshot")
 
     for pattern, action, target in _APP_PATTERNS:

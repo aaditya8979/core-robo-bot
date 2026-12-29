@@ -7,10 +7,12 @@ import io
 import json
 import os
 import platform
+import re
 import shlex
 import shutil
 import subprocess
 import tempfile
+import threading
 import wave
 from collections import defaultdict
 from dataclasses import dataclass
@@ -20,15 +22,42 @@ from typing import Any, Awaitable, Callable
 import websockets
 from loguru import logger
 from websockets.asyncio.server import Server, ServerConnection, serve
+from websockets.datastructures import Headers
+from websockets.http11 import Response
 
 from nanobot.bus.events import InboundMessage
 from nanobot.bus.queue import MessageBus
 from nanobot.jarvis.desktop_profile import DesktopProfile
 from nanobot.jarvis.fast_router import classify_intent_category, match_fast_path
 from nanobot.security.permission_gate import PermissionGate
+from nanobot.webui.websocket_logging import websockets_server_logger
 
 TranscriptionsFn = Callable[[Path], Awaitable[str]]
 SynthesizerFn = Callable[[str], Awaitable[bytes | None]]
+
+_STT_LOCK = threading.Lock()
+
+_WHISPER_HALLUCINATION_RE = re.compile(
+    r"^(?:"
+    r"thank\s+you(?:\s+(?:very\s+much|so\s+much|all|everyone))?(?:\s+for\s+watching)?|"
+    r"thanks(?:\s+for\s+watching|\s+so\s+much|\s+a\s+lot)?|"
+    r"please\s+(?:like\s+and\s+)?subscribe|"
+    r"see\s+you\s+(?:next\s+time|soon|later)|"
+    r"bye(?:-bye)?|goodbye|"
+    r"you|oh|hm+|uh+|um+|"
+    r"\[(?:blank_audio|silence|music|applause|laughter|inaudible|noise)\]|"
+    r"\((?:music|silence|applause|laughter|inaudible|sighs?)\)|"
+    r"subtitles\s+by\b.*|amara\.org.*"
+    r")[\s.!?,…]*$",
+    re.IGNORECASE,
+)
+
+
+def _filter_whisper_hallucination(text: str) -> str:
+    clean = (text or "").strip()
+    if not clean or _WHISPER_HALLUCINATION_RE.match(clean):
+        return ""
+    return clean
 
 
 @dataclass
@@ -39,6 +68,9 @@ class ESP32BridgeConfig:
     channels: int = 1
     sample_width: int = 2
     max_buffer_bytes: int = 16000 * 2 * 25  # 25s max audio buffer per utterance
+    ws_ping_interval: float | None = 30.0
+    ws_ping_timeout: float | None = 60.0
+    ws_close_timeout: float = 5.0
 
 
 def pcm16_duration_ms(
@@ -137,7 +169,11 @@ async def default_local_stt(wav_path: Path) -> str:
     if custom_cmd:
         def _run_custom() -> str:
             parts = [*shlex.split(custom_cmd), str(wav_path)]
-            proc = subprocess.run(parts, capture_output=True, text=True, check=False, timeout=30)
+            with _STT_LOCK:
+                try:
+                    proc = subprocess.run(parts, capture_output=True, text=True, check=False, timeout=30)
+                except (subprocess.TimeoutExpired, OSError):
+                    return ""
             return proc.stdout.strip() if proc.returncode == 0 else ""
 
         return await asyncio.to_thread(_run_custom)
@@ -156,24 +192,34 @@ async def default_local_stt(wav_path: Path) -> str:
                 break
     if whisper_cli and model_path and Path(model_path).is_file():
         def _run_cpp() -> str:
-            proc = subprocess.run(
-                [
-                    whisper_cli,
-                    "-m",
-                    model_path,
-                    "-f",
-                    str(wav_path),
-                    "--no-timestamps",
-                    "-nt",
-                    "--prompt",
-                    "Hey Jane, Jane, Jarvis, YouTube, WhatsApp, Gmail, mute, screenshot, open, kholo, bhejo.",
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=30,
-            )
-            return proc.stdout.strip() if proc.returncode == 0 else ""
+            with _STT_LOCK:
+                try:
+                    proc = subprocess.run(
+                        [
+                            whisper_cli,
+                            "-m",
+                            model_path,
+                            "-f",
+                            str(wav_path),
+                            "--no-timestamps",
+                            "-np",
+                            "-sns",
+                            "-nf",
+                            "-nth",
+                            "0.45",
+                            "--prompt",
+                            "Hey Jane, Jane, Jarvis, YouTube, WhatsApp, Gmail, mute, screenshot, open, kholo, bhejo.",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        timeout=30,
+                    )
+                except (subprocess.TimeoutExpired, OSError):
+                    return ""
+            if proc.returncode != 0:
+                return ""
+            return _filter_whisper_hallucination(proc.stdout.strip())
 
         return await asyncio.to_thread(_run_cpp)
 
@@ -208,10 +254,25 @@ class ESP32VoiceBridge:
         self._devices: dict[str, ServerConnection] = {}
         self._server: Server | None = None
 
+    async def _http_health(self, _conn: ServerConnection, request: Any) -> Response | None:
+        if getattr(request, "path", None) == "/health":
+            body = json.dumps({"status": "ok", **self.bridge_health()}).encode("utf-8")
+            return Response(200, "OK", Headers({"Content-Type": "application/json", "Content-Length": str(len(body))}), body)
+        return None
+
     async def start(self) -> None:
         if self._server is not None:
             return
-        self._server = await serve(self._handle_client, self.config.host, self.config.port)
+        self._server = await serve(
+            self._handle_client,
+            self.config.host,
+            self.config.port,
+            ping_interval=self.config.ws_ping_interval,
+            ping_timeout=self.config.ws_ping_timeout,
+            close_timeout=self.config.ws_close_timeout,
+            process_request=self._http_health,
+            logger=websockets_server_logger(),
+        )
         logger.info("ESP32 Voice Bridge listening on ws://{}:{}", self.config.host, self.config.port)
 
     async def stop(self) -> None:
@@ -244,15 +305,18 @@ class ESP32VoiceBridge:
         ws = self._devices.get(device_id)
         if ws is None:
             return False
+        wav_bytes = await self.tts_fn(text)
         payload: dict[str, Any] = {"type": "tts", "state": "sentence_start", "text": text}
         if ticket_id:
             payload["ticket_id"] = ticket_id
-        await ws.send(json.dumps(payload, ensure_ascii=False))
-        wav_bytes = await self.tts_fn(text)
-        if wav_bytes:
-            # Strip 44-byte WAV header for raw PCM DAC playback on lightweight ESP32 clients
-            raw_pcm = wav_bytes[44:] if wav_bytes[:4] == b"RIFF" and len(wav_bytes) > 44 else wav_bytes
-            await ws.send(raw_pcm)
+        try:
+            await asyncio.wait_for(ws.send(json.dumps(payload, ensure_ascii=False)), timeout=10.0)
+            if wav_bytes:
+                # Strip 44-byte WAV header for raw PCM DAC playback on lightweight ESP32 clients
+                raw_pcm = wav_bytes[44:] if wav_bytes[:4] == b"RIFF" and len(wav_bytes) > 44 else wav_bytes
+                await asyncio.wait_for(ws.send(raw_pcm), timeout=15.0)
+        except (websockets.ConnectionClosed, asyncio.TimeoutError, OSError):
+            return False
         return True
 
     async def _handle_client(self, ws: ServerConnection) -> None:
@@ -279,7 +343,7 @@ class ESP32VoiceBridge:
         except websockets.ConnectionClosed:
             pass
         finally:
-            for registered_id in [k for k, v in list(self._devices.items()) if v is ws or k == device_id]:
+            for registered_id in [k for k, v in list(self._devices.items()) if v is ws]:
                 self._devices.pop(registered_id, None)
                 self._buffers.pop(registered_id, None)
 
@@ -384,7 +448,7 @@ class ESP32VoiceBridge:
         with tempfile.TemporaryDirectory(prefix="jarvis_esp32_stt_") as td:
             wav_path = Path(td) / "utterance.wav"
             wav_path.write_bytes(wav_bytes)
-            transcript = (await self.transcribe_fn(wav_path)).strip()
+            transcript = _filter_whisper_hallucination(await self.transcribe_fn(wav_path))
         if transcript and publish:
             await self._publish_transcript(device_id, transcript)
         return transcript

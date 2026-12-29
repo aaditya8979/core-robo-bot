@@ -5,12 +5,13 @@ from __future__ import annotations
 import gc
 import json
 import math
+import queue
 import random
 import re
 import threading
 import time
-from dataclasses import asdict, dataclass
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from dataclasses import asdict, dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -121,12 +122,18 @@ def _normalize_tc_args_for_template(conversations: list[dict[str, Any]]) -> list
     return cleaned
 
 
-def parse_hermes_tool_calls(text: str) -> tuple[str, list[dict[str, Any]]]:
+def parse_hermes_tool_calls(
+    text: str,
+    *,
+    max_calls: int | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
     """Extract Qwen <tool_call>{...}</tool_call> or bare JSON tool payloads into OpenAI tool_calls."""
     raw = (text or "").strip()
     calls: list[dict[str, Any]] = []
 
     def _append_call(data: Any) -> bool:
+        if max_calls is not None and len(calls) >= max_calls:
+            return False
         if not isinstance(data, dict) or not data.get("name"):
             return False
         args = data.get("arguments")
@@ -867,7 +874,7 @@ class DualBrainEngine:
         temperature: float = 0.0,
         explicit_head: str | None = None,
     ) -> dict[str, Any]:
-        from mlx_lm import generate
+        from mlx_lm import stream_generate
         from mlx_lm.sample_utils import make_logits_processors, make_sampler
 
         head = should_activate_takeover(messages, tools=tools, explicit_head=explicit_head)
@@ -882,15 +889,32 @@ class DualBrainEngine:
             )
             sampler = make_sampler(temp=float(temperature))
             logits_processors = make_logits_processors(repetition_penalty=1.12, repetition_context_size=24)
-            raw_text = generate(
+            chunks: list[str] = []
+            raw_text = ""
+            stream = stream_generate(
                 self.forward_proxy,
                 self.tokenizer,
                 prompt=prompt,
                 max_tokens=max_tokens,
                 sampler=sampler,
                 logits_processors=logits_processors,
-                verbose=False,
             )
+            try:
+                for resp in stream:
+                    piece = getattr(resp, "text", str(resp))
+                    if piece:
+                        chunks.append(piece)
+                        joined = "".join(chunks)
+                        stop_idx = joined.find("</tool_call>")
+                        if stop_idx != -1:
+                            raw_text = joined[: stop_idx + len("</tool_call>")]
+                            break
+                else:
+                    raw_text = "".join(chunks)
+            finally:
+                close_fn = getattr(stream, "close", None)
+                if callable(close_fn):
+                    close_fn()
             try:
                 import mlx.core as mx
 
@@ -898,7 +922,7 @@ class DualBrainEngine:
             except Exception:
                 pass
 
-        prose, parsed_calls = parse_hermes_tool_calls(raw_text)
+        prose, parsed_calls = parse_hermes_tool_calls(raw_text, max_calls=1)
         msg_obj: dict[str, Any] = {"role": "assistant", "content": prose or None}
         if parsed_calls:
             msg_obj["tool_calls"] = parsed_calls
@@ -939,7 +963,7 @@ def make_dual_brain_http_server(
     *,
     host: str = "127.0.0.1",
     port: int = 8088,
-) -> HTTPServer:
+) -> ThreadingHTTPServer:
     """Serve OpenAI-compatible /v1/chat/completions over the shared-base DualBrainEngine."""
 
     class _Handler(BaseHTTPRequestHandler):
@@ -1019,7 +1043,7 @@ def make_dual_brain_http_server(
                 self._send_json(400, {"error": "invalid json"})
                 return
             try:
-                out = engine.chat_completion(
+                out = self.server.run_inference(  # type: ignore[attr-defined]
                     messages=req.get("messages") or [],
                     tools=req.get("tools"),
                     max_tokens=min(int(req.get("max_tokens") or 512), 1024),
@@ -1034,4 +1058,57 @@ def make_dual_brain_http_server(
             else:
                 self._send_json(200, out)
 
-    return HTTPServer((host, port), _Handler)
+    @dataclass
+    class _InferJob:
+        kwargs: dict[str, Any]
+        done: threading.Event = field(default_factory=threading.Event)
+        result: dict[str, Any] | None = None
+        error: BaseException | None = None
+
+    class _Server(ThreadingHTTPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+        def __init__(self, server_address: tuple[str, int], handler_cls: type[BaseHTTPRequestHandler]) -> None:
+            super().__init__(server_address, handler_cls)
+            self._work_q: queue.Queue[_InferJob | None] = queue.Queue()
+
+        def run_inference(self, **kwargs: Any) -> dict[str, Any]:
+            job = _InferJob(kwargs=kwargs)
+            self._work_q.put(job)
+            job.done.wait()
+            if job.error is not None:
+                raise job.error
+            assert job.result is not None
+            return job.result
+
+        def serve_forever(self, poll_interval: float = 0.5) -> None:
+            http_thread = threading.Thread(
+                target=super().serve_forever,
+                kwargs={"poll_interval": poll_interval},
+                daemon=True,
+            )
+            http_thread.start()
+            try:
+                while True:
+                    job = self._work_q.get()
+                    if job is None:
+                        break
+                    try:
+                        job.result = engine.chat_completion(**job.kwargs)
+                    except BaseException as exc:
+                        job.error = exc
+                    finally:
+                        job.done.set()
+            finally:
+                try:
+                    super().shutdown()
+                except Exception:
+                    pass
+                http_thread.join(timeout=2.0)
+
+        def shutdown(self) -> None:
+            super().shutdown()
+            self._work_q.put(None)
+
+    return _Server((host, port), _Handler)

@@ -755,6 +755,10 @@ def format_session_poll(session_id: str, poll: _SessionPoll) -> str:
             maximum=MAX_WAIT_FOR_MS,
             nullable=True,
         ),
+        ticket_id=StringSchema(
+            "Optional verified Tier-2 confirmation ticket if previously requested.",
+            nullable=True,
+        ),
         required=["session_id"],
     )
 )

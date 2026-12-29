@@ -78,6 +78,7 @@ ALLOWED_APPS: frozenset[str] = frozenset({
 
 ALLOWED_SYSTEM_ACTIONS: frozenset[str] = frozenset({
     "open_app",
+    "close_app",
     "open_url",
     "focus_window",
     "type_text",
@@ -178,6 +179,24 @@ class PermissionGate:
                 """
             )
 
+    _APP_ALIAS_MAP: dict[str, str] = {
+        "photo booth": "camera",
+        "iterm2": "iterm",
+        "system preferences": "settings",
+        "system settings": "settings",
+        "zoom.us": "zoom",
+        "cisco packet tracer 9.0.1": "cisco packet tracer",
+    }
+
+    @classmethod
+    def _normalize_app_target(cls, raw: str) -> str:
+        name = str(raw or "").strip().lower().rstrip("/")
+        if "/" in name or "\\" in name:
+            name = Path(name).name.lower()
+        if name.endswith(".app"):
+            name = name[:-4].strip()
+        return cls._APP_ALIAS_MAP.get(name, name)
+
     def classify_tool(
         self,
         tool_name: str,
@@ -199,9 +218,11 @@ class PermissionGate:
                 return RiskTier.TIER_3_HARD_DENY, f"Unsupported desktop_control action: {action!r}"
             if action in ("check_app_running", "get_frontmost_app", "screenshot"):
                 return RiskTier.TIER_0_READ, None
-            if action in ("open_app", "focus_window"):
-                app = str(params.get("target") or "").strip().lower()
-                allowed = ALLOWED_APPS | {str(a).strip().lower() for a in (extra_allowed_apps or ()) if str(a).strip()}
+            if action in ("open_app", "focus_window", "close_app"):
+                app = self._normalize_app_target(str(params.get("target") or ""))
+                allowed = ALLOWED_APPS | {
+                    self._normalize_app_target(str(a)) for a in (extra_allowed_apps or ()) if str(a).strip()
+                }
                 if app and app not in allowed:
                     return RiskTier.TIER_3_HARD_DENY, f"App {app!r} is not in ALLOWED_APPS."
             if action == "open_url":
