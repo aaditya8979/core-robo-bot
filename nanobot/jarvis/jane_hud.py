@@ -456,9 +456,17 @@ JANE_HUD_HTML = r"""<!DOCTYPE html>
         const url = URL.createObjectURL(blob);
         const audio = new Audio(url);
         await new Promise((resolve) => {
-          audio.onended = resolve;
-          audio.onerror = resolve;
-          audio.play().catch(resolve);
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve();
+          };
+          const timer = setTimeout(finish, 15000);
+          audio.onended = finish;
+          audio.onerror = finish;
+          audio.play().catch(finish);
         });
         URL.revokeObjectURL(url);
       } finally {
@@ -476,11 +484,14 @@ JANE_HUD_HTML = r"""<!DOCTYPE html>
       flushing = true;
       const wav = encodeWav16k(samples, sampleRate);
       setHudState("thinking", "Processing speech...", "THINKING");
+      const ac = new AbortController();
+      const fetchTimer = setTimeout(() => ac.abort(), 30000);
       try {
         const res = await fetch("/api/transcribe?awake=" + (awake ? "1" : "0"), {
           method: "POST",
           headers: { "Content-Type": "audio/wav" },
           body: wav,
+          signal: ac.signal,
         });
         const data = await res.json();
         if (data.transcript) {
@@ -500,6 +511,7 @@ JANE_HUD_HTML = r"""<!DOCTYPE html>
       } catch (err) {
         appendLog("System", "Audio error: " + String(err));
       } finally {
+        clearTimeout(fetchTimer);
         flushing = false;
         if (running && !speaking) {
           setHudState(awake ? "awake" : "standby", awake ? "Jane Awake — Speak Command" : "Listening for 'Hey Jane'", awake ? "LISTENING" : "HEY JANE");
@@ -536,11 +548,15 @@ JANE_HUD_HTML = r"""<!DOCTYPE html>
       try {
         mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
         audioCtx = new AudioContext();
+        if (audioCtx.state === "suspended") await audioCtx.resume();
         sampleRate = audioCtx.sampleRate;
         const src = audioCtx.createMediaStreamSource(mediaStream);
         processor = audioCtx.createScriptProcessor(4096, 1, 1);
+        const silentGain = audioCtx.createGain();
+        silentGain.gain.value = 0;
         src.connect(processor);
-        processor.connect(audioCtx.destination);
+        processor.connect(silentGain);
+        silentGain.connect(audioCtx.destination);
         running = true;
         micBtn.textContent = "Stop Mic";
         setHudState("standby", "Listening for 'Hey Jane'", "HEY JANE");
