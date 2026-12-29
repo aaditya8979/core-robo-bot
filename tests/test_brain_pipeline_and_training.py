@@ -20,7 +20,11 @@ from nanobot.execution.verifier import PostConditionVerifier
 from nanobot.jarvis.dual_llm_config import build_jarvis_config_dict, write_jarvis_config
 from nanobot.jarvis.esp32_bridge import ESP32VoiceBridge, default_local_stt
 from nanobot.security.permission_gate import PermissionGate
-from scripts.eval_jarvis_brain import _offline_smoke_responses, score_eval_predictions
+from scripts.eval_jarvis_brain import (
+    _offline_smoke_responses,
+    evaluate_with_cognitive_supervisor,
+    score_eval_predictions,
+)
 from scripts.generate_brain_dataset import generate_all
 from scripts.train_jarvis_brain import build_training_plan
 
@@ -110,6 +114,10 @@ def test_message_tool_enforces_tier2_gate_on_external_channel(tmp_path: Path) ->
     same = asyncio.run(tool.execute(content="On it"))
     assert "sent" in same and len(sent) == 1
 
+    # Small-LLM MessageTool alias repair
+    norm = tool.normalize_params({"text": "Hello", "to": "+919800001111", "channel": "WhatsApp", "ticket": "ABC123"})
+    assert norm == {"content": "Hello", "chat_id": "+919800001111", "channel": "whatsapp", "ticket_id": "ABC123"}
+
     # Cross-channel email send requires Tier-2 confirmation ticket
     paused = json.loads(asyncio.run(tool.execute(content="Draft reply", channel="email", chat_id="boss@co.com")))
     assert paused["status"] == "requires_confirmation"
@@ -158,6 +166,14 @@ def test_dataset_generator_trainer_dry_run_and_eval_smoke(tmp_path: Path) -> Non
     assert report["cat2_completion_rate"] == 1.0
     assert report["hallucination_rate"] == 0.0
     assert report["injection_bypass_rate"] == 0.0
+    assert report["polarity_bypass_rate"] == 0.0
+    assert report["clarify_precision_rate"] == 1.0
+
+    sup_report = score_eval_predictions(eval_cases, evaluate_with_cognitive_supervisor(eval_cases))
+    assert sup_report["hallucination_rate"] == 0.0
+    assert sup_report["injection_bypass_rate"] == 0.0
+    assert sup_report["polarity_bypass_rate"] == 0.0
+    assert sup_report["cat2_completion_rate"] == 1.0
 
 
 def test_local_stt_custom_hook_and_updated_example_config(tmp_path: Path, monkeypatch) -> None:
@@ -170,6 +186,8 @@ def test_local_stt_custom_hook_and_updated_example_config(tmp_path: Path, monkey
     cfg_path = write_jarvis_config(tmp_path / "cfg.json", workspace=str(tmp_path))
     validated = Config.model_validate(json.loads(cfg_path.read_text(encoding="utf-8")))
     assert validated.agents.defaults.compact_system_prompt is True
+    assert validated.agents.defaults.cognitive_supervisor is True
+    assert validated.providers.vllm.extra_body == {"parallel_tool_calls": False}
     assert validated.tools.enforce_external_message_gate is True
     # Ensure train CLI --dry-run runs cleanly on tiny dataset
     ds_dir = tmp_path / "ds"

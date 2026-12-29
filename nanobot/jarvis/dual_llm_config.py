@@ -62,10 +62,12 @@ def build_jarvis_config_dict(
             "vllm": {
                 "api_base": cloud_vllm_api_base,
                 "api_key": cloud_vllm_api_key,
+                "extraBody": {"parallel_tool_calls": False},
             },
             "ollama": {
                 "api_base": local_ollama_api_base,
                 "api_key": "ollama",
+                "extraBody": {"parallel_tool_calls": False},
             },
         },
         "channels": {

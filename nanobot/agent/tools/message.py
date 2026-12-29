@@ -107,6 +107,31 @@ class MessageTool(Tool):
     def set_send_callback(self, callback: Callable[[OutboundMessage], Awaitable[None]]) -> None:
         self._send_callback = callback
 
+    def normalize_params(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Repair common 3B-7B parameter aliases before JSON schema validation."""
+        out = dict(params)
+        if not str(out.get("content") or "").strip():
+            out.pop("content", None)
+            for alias in ("text", "body", "msg", "message"):
+                val = out.pop(alias, None)
+                if val is not None and str(val).strip():
+                    out["content"] = str(val).strip()
+                    break
+        if not str(out.get("chat_id") or "").strip():
+            out.pop("chat_id", None)
+            for alias in ("to", "recipient", "target", "user"):
+                val = out.pop(alias, None)
+                if val is not None and str(val).strip():
+                    out["chat_id"] = str(val).strip()
+                    break
+        if "ticket_id" not in out and "ticket" in out:
+            val = out.pop("ticket", None)
+            if val is not None and str(val).strip():
+                out["ticket_id"] = str(val).strip()
+        if isinstance(out.get("channel"), str):
+            out["channel"] = out["channel"].strip().lower()
+        return out
+
     @property
     def name(self) -> str:
         return "message"

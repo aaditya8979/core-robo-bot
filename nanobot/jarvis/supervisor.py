@@ -682,8 +682,14 @@ class CognitiveSupervisor:
                         params["channel"] = ent.channel
                     raw_chat = ent.canonical_target
                 if not ledger.is_target_grounded(raw_chat):
+                    grounded_hint = ", ".join(sorted(ledger.observed_emails | ledger.observed_phones)[:3])
+                    hint = (
+                        f" Use a verified target ({grounded_hint}) instead."
+                        if grounded_hint
+                        else " Ask the user for the exact recipient or call email_check first."
+                    )
                     return ToolResult.error(
-                        f"Blocked ungrounded recipient target {raw_chat!r}; ask user for exact recipient or check inbox first.",
+                        f"Blocked ungrounded recipient target {raw_chat!r}.{hint}",
                         error_code="UNGROUNDED_TARGET",
                     )
 
