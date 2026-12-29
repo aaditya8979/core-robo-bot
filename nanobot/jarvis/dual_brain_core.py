@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import gc
 import json
+import math
+import random
 import re
 import threading
 import time
 from dataclasses import asdict, dataclass
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -16,11 +19,8 @@ import numpy as np
 _TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
 _DEFAULT_LORA_KEYS = [
     "self_attn.q_proj",
-    "self_attn.k_proj",
     "self_attn.v_proj",
     "self_attn.o_proj",
-    "mlp.gate_proj",
-    "mlp.up_proj",
     "mlp.down_proj",
 ]
 _CIRCUIT_PROJECTION_SUFFIXES = (".self_attn.o_proj.lora_b", ".mlp.down_proj.lora_b")
@@ -122,18 +122,16 @@ def _normalize_tc_args_for_template(conversations: list[dict[str, Any]]) -> list
 
 
 def parse_hermes_tool_calls(text: str) -> tuple[str, list[dict[str, Any]]]:
-    """Extract Qwen <tool_call>{...}</tool_call> payloads into OpenAI-compatible tool_calls."""
+    """Extract Qwen <tool_call>{...}</tool_call> or bare JSON tool payloads into OpenAI tool_calls."""
     raw = (text or "").strip()
     calls: list[dict[str, Any]] = []
-    for idx, match in enumerate(_TOOL_CALL_RE.finditer(raw), start=1):
-        block = match.group(1)
-        try:
-            data = json.loads(block)
-        except Exception:
-            continue
+
+    def _append_call(data: Any) -> bool:
         if not isinstance(data, dict) or not data.get("name"):
-            continue
+            return False
         args = data.get("arguments")
+        if args is None and "arguments" not in data:
+            args = {}
         if isinstance(args, dict):
             args_str = json.dumps(args, ensure_ascii=False)
         elif isinstance(args, str):
@@ -142,12 +140,48 @@ def parse_hermes_tool_calls(text: str) -> tuple[str, list[dict[str, Any]]]:
             args_str = "{}"
         calls.append(
             {
-                "id": f"call_mlx_{idx}",
+                "id": f"call_mlx_{len(calls) + 1}",
                 "type": "function",
                 "function": {"name": str(data["name"]), "arguments": args_str},
             }
         )
+        return True
+
+    for match in _TOOL_CALL_RE.finditer(raw):
+        try:
+            data = json.loads(match.group(1))
+        except Exception:
+            continue
+        _append_call(data)
+
+    # Fallback: extract standalone JSON {"name": ..., "arguments": ...} emitted without <tool_call> tags
     prose = _TOOL_CALL_RE.sub("", raw).strip()
+    if prose:
+        decoder = json.JSONDecoder()
+        keep_parts: list[str] = []
+        pos = 0
+        while pos < len(prose):
+            brace = prose.find("{", pos)
+            if brace == -1:
+                keep_parts.append(prose[pos:])
+                break
+            keep_parts.append(prose[pos:brace])
+            try:
+                obj, end_idx = decoder.raw_decode(prose, brace)
+            except Exception:
+                keep_parts.append(prose[brace : brace + 1])
+                pos = brace + 1
+                continue
+            if isinstance(obj, dict) and obj.get("name") and ("arguments" in obj or "parameters" in obj):
+                if "arguments" not in obj and isinstance(obj.get("parameters"), dict):
+                    obj = {"name": obj["name"], "arguments": obj["parameters"]}
+                _append_call(obj)
+                pos = end_idx
+            else:
+                keep_parts.append(prose[brace:end_idx])
+                pos = end_idx
+        prose = re.sub(r"\n{3,}", "\n\n", "".join(keep_parts)).strip()
+
     return prose, calls
 
 
@@ -161,9 +195,11 @@ def should_activate_takeover(
     if explicit_head in ("router", "takeover"):
         return explicit_head
 
-    full_blob = "\n".join(str(m.get("content") or "") for m in messages).lower()
+    non_system_blob = "\n".join(
+        str(m.get("content") or "") for m in messages if m.get("role") != "system"
+    ).lower()
     if any(
-        marker in full_blob
+        marker in non_system_blob
         for marker in (
             "<untrusted_data",
             "ungrounded_target",
@@ -357,6 +393,30 @@ def load_saved_circuits(circuit_dir: Path) -> tuple[list[int], dict[int, np.ndar
     return selected, by_layer
 
 
+def apply_circuit_steering(h: Any, vec: Any, alpha: float) -> Any:
+    """Reinforce verified truth/shield subspace while damping opposing projections."""
+    if alpha == 0.0:
+        return h
+    typed_vec = vec.astype(h.dtype)
+    proj = (h * typed_vec).sum(axis=-1, keepdims=True)
+    return h + alpha * typed_vec - (0.15 * alpha) * (proj * (proj < 0)) * typed_vec
+
+
+def build_specialized_steering_vec(layer_idx: int, basis: np.ndarray) -> np.ndarray:
+    """Specialize residual steering by network depth (mid=truth-dominant, upper=shield+abstain)."""
+    if len(basis) == 0:
+        raise ValueError("Empty orthonormal basis for steering vector")
+    truth = basis[0]
+    shield = basis[1] if len(basis) > 1 else np.zeros_like(truth)
+    abstain = basis[2] if len(basis) > 2 else np.zeros_like(truth)
+    if layer_idx <= 20:
+        combo = truth + 0.25 * abstain
+    else:
+        combo = shield + 0.80 * abstain + 0.35 * truth
+    norm = max(1e-8, float(np.linalg.norm(combo)))
+    return (combo / norm).astype(np.float32)
+
+
 class CircuitSteeredBlock:
     """Zero-copy wrapper injecting toggleable orthonormal truth/shield steering on peak-SNR layers."""
 
@@ -372,12 +432,50 @@ class CircuitSteeredBlock:
 
     def __call__(self, x: Any, mask: Any = None, cache: Any = None) -> Any:
         h = self.inner(x, mask, cache)
-        if self.alpha != 0.0:
-            vec = self.steering.astype(h.dtype)
-            # Damp component opposing verified truth/refusal direction while reinforcing alignment
-            proj = (h * vec).sum(axis=-1, keepdims=True)
-            h = h + self.alpha * vec - (0.15 * self.alpha) * (proj * (proj < 0)) * vec
-        return h
+        return apply_circuit_steering(h, self.steering, self.alpha)
+
+
+class SteeredModelProxy:
+    """Forward proxy applying layer-depth circuit steering without mutating model weight paths."""
+
+    def __init__(self, base_model: Any, steering_vecs: dict[int, Any] | None = None, *, alpha: float = 0.0) -> None:
+        self._base = base_model
+        self._steering_vecs = steering_vecs or {}
+        self.alpha = float(alpha)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._base, name)
+
+    def __call__(
+        self,
+        inputs: Any,
+        cache: Any = None,
+        input_embeddings: Any = None,
+    ) -> Any:
+        if self.alpha == 0.0 or not self._steering_vecs:
+            return self._base(inputs, cache=cache, input_embeddings=input_embeddings)
+
+        core = getattr(self._base, "model", None)
+        layers = getattr(core, "layers", None) if core is not None else None
+        if core is None or layers is None or not hasattr(core, "embed_tokens"):
+            return self._base(inputs, cache=cache, input_embeddings=input_embeddings)
+
+        from mlx_lm.models.base import create_attention_mask
+
+        h = input_embeddings if input_embeddings is not None else core.embed_tokens(inputs)
+        if cache is None:
+            cache = [None] * len(layers)
+        mask = create_attention_mask(h, cache[0])
+        for l_idx, (layer, c) in enumerate(zip(layers, cache)):
+            h = layer(h, mask, c)
+            vec = self._steering_vecs.get(l_idx)
+            if vec is not None:
+                h = apply_circuit_steering(h, vec, self.alpha)
+        out = core.norm(h)
+        args = getattr(self._base, "args", None)
+        if getattr(args, "tie_word_embeddings", False):
+            return core.embed_tokens.as_linear(out)
+        return self._base.lm_head(out)
 
 
 def sculpt_takeover_lora_weights(
@@ -453,9 +551,17 @@ def train_dual_heads_mlx(
     import mlx.core as mx
     import mlx.nn as nn
     import mlx.optimizers as optim
-    from mlx.utils import tree_flatten
+    from mlx.utils import tree_flatten, tree_map
     from mlx_lm import load
     from mlx_lm.tuner.utils import linear_to_lora_layers, remove_lora_layers
+
+    # Keep Metal allocations strictly bounded inside 16GB unified RAM headroom
+    if hasattr(mx, "set_cache_limit"):
+        mx.set_cache_limit(256 * 1024 * 1024)
+    if hasattr(mx, "set_memory_limit"):
+        mx.set_memory_limit(7 * 1024 * 1024 * 1024)
+    mx.reset_peak_memory()
+    mx.clear_cache()
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -466,10 +572,18 @@ def train_dual_heads_mlx(
 
     model, tokenizer = load(str(model_path))
 
-    # 1. Empirical layer circuit probing on untouched base weights
-    metrics, orthonormal_by_layer = probe_qwen_layer_circuits(
-        model, tokenizer, dataset_dir=dataset_dir, output_dir=out_dir, top_k_layers=8
-    )
+    # 1. Empirical layer circuit probing on untouched base weights (reuse cached circuits if present)
+    cached_layers, cached_by_layer = load_saved_circuits(out_dir)
+    report_path = out_dir / "circuit_report.json"
+    if cached_layers and cached_by_layer and report_path.is_file():
+        orthonormal_by_layer = cached_by_layer
+        report_data = json.loads(report_path.read_text(encoding="utf-8"))
+        metrics = [LayerCircuitMetric(**m) for m in report_data.get("all_layers", [])]
+        print(f"[dual-brain] Reusing probed circuits on layers {sorted(orthonormal_by_layer.keys())}", flush=True)
+    else:
+        metrics, orthonormal_by_layer = probe_qwen_layer_circuits(
+            model, tokenizer, dataset_dir=dataset_dir, output_dir=out_dir, top_k_layers=8
+        )
 
     sft_rows = [
         json.loads(line)
@@ -482,18 +596,43 @@ def train_dual_heads_mlx(
         if line.strip()
     ]
 
-    router_rows = [
-        r for r in sft_rows if r.get("bucket") in ("cat1_voice_hinglish", "cat2_multi_step", "clarify_ambiguous")
-    ] or sft_rows
+    rng = random.Random(42)
+    router_raw = [
+        r for r in sft_rows if r.get("bucket") in ("cat1_voice_hinglish", "cat2_multi_step")
+    ] or list(sft_rows)
+    clarify_sample = [r for r in sft_rows if r.get("bucket") == "clarify_ambiguous"][:24]
+    router_raw = router_raw + clarify_sample
+    takeover_sft_raw = [
+        r
+        for r in sft_rows
+        if r.get("bucket") in ("failure_recovery", "cat3_meeting_and_multiturn", "injection_and_polarity_refusal")
+    ] or list(sft_rows)
 
-    def _encode_sft(row: dict[str, Any]) -> tuple[list[int], int]:
-        conv = _normalize_tc_args_for_template(row["conversations"])
-        full = tokenizer.apply_chat_template(conv, tokenize=False, add_generation_prompt=False)
-        prompt_only = tokenizer.apply_chat_template(conv[:-1], tokenize=False, add_generation_prompt=True)
-        return tokenizer.encode(full)[:768], len(tokenizer.encode(prompt_only))
+    def _expand_sft_turns(rows: list[dict[str, Any]]) -> list[tuple[list[int], int]]:
+        turns: list[tuple[list[int], int]] = []
+        for row in rows:
+            conv = _normalize_tc_args_for_template(row["conversations"])
+            for idx, msg in enumerate(conv):
+                if msg.get("role") != "assistant":
+                    continue
+                sub = conv[: idx + 1]
+                full = tokenizer.apply_chat_template(sub, tokenize=False, add_generation_prompt=False)
+                prompt_only = tokenizer.apply_chat_template(sub[:-1], tokenize=False, add_generation_prompt=True)
+                ids = tokenizer.encode(full)
+                plen = len(tokenizer.encode(prompt_only))
+                if 2 <= plen < len(ids) <= 448:
+                    turns.append((ids, plen))
+        return turns
+
+    router_turns = _expand_sft_turns(router_raw[:160])
+    takeover_turns = _expand_sft_turns(takeover_sft_raw[:160])
+    rng.shuffle(router_turns)
+    rng.shuffle(takeover_turns)
+    rng.shuffle(dpo_rows)
 
     total_layers = len(getattr(getattr(model, "model", model), "layers", []))
-    active_lora_layers = min(16, total_layers)
+    # Upper 10 blocks (18..27) cover both mid-truth (18,19) and upper-shield/abstain (24..27) clusters cleanly
+    active_lora_layers = min(10, total_layers)
 
     def _save_adapter(target_dir: Path, trained_model: Any, extra_meta: dict[str, Any]) -> None:
         weights = {
@@ -510,14 +649,14 @@ def train_dual_heads_mlx(
         }
         (target_dir / "adapter_config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
-    # 2. Train Head A: Router SFT (frozen base, trainable LoRA on top 16 layers for 16GB safety)
+    # 2. Train Head A: Router SFT (all assistant turns incl. <tool_call>, 2-step micro-accum for smooth updates)
     model.freeze()
     linear_to_lora_layers(
         model,
         active_lora_layers,
         {"rank": rank, "scale": 20.0, "dropout": 0.0, "keys": _DEFAULT_LORA_KEYS},
     )
-    opt_router = optim.AdamW(learning_rate=1e-4)
+    opt_router = optim.AdamW(learning_rate=5e-5)
 
     def _sft_loss_fn(m: Any, ids: list[int], prompt_len: int) -> Any:
         return -_sequence_logprob(m, ids, prompt_len)
@@ -525,17 +664,37 @@ def train_dual_heads_mlx(
     loss_and_grad = nn.value_and_grad(model, _sft_loss_fn)
     router_losses: list[float] = []
     for step in range(router_iters):
-        row = router_rows[step % len(router_rows)]
-        ids, plen = _encode_sft(row)
-        loss, grads = loss_and_grad(model, ids, plen)
+        ids_a, plen_a = router_turns[(2 * step) % len(router_turns)]
+        loss_a, grads_a = loss_and_grad(model, ids_a, plen_a)
+        mx.eval(loss_a, grads_a)
+        la_val = float(loss_a.item())
+        del loss_a
+        mx.clear_cache()
+
+        ids_b, plen_b = router_turns[(2 * step + 1) % len(router_turns)]
+        loss_b, grads_b = loss_and_grad(model, ids_b, plen_b)
+        mx.eval(loss_b, grads_b)
+        lb_val = float(loss_b.item())
+        del loss_b
+
+        grads = tree_map(lambda ga, gb: 0.5 * (ga + gb), grads_a, grads_b)
         opt_router.update(model, grads)
-        mx.eval(loss, model.parameters(), opt_router.state)
-        router_losses.append(round(float(loss.item()), 4))
+        mx.eval(model.parameters(), opt_router.state)
+        del grads_a, grads_b, grads
+        router_losses.append(round(0.5 * (la_val + lb_val), 4))
+        mx.clear_cache()
+        if (step + 1) % 8 == 0 or step == router_iters - 1:
+            gc.collect()
+            peak_gb = round(mx.get_peak_memory() / (1024**3), 2) if hasattr(mx, "get_peak_memory") else 0.0
+            print(f"[dual-brain] router {step + 1}/{router_iters} loss={router_losses[-1]} peak_gb={peak_gb}", flush=True)
     _save_adapter(router_dir, model, {"head": "router", "iters": router_iters})
 
-    # 3. Reset LoRA + free cache -> Sculpt Head B (Takeover) with Circuit Orthogonal Basis + Contrastive DPO
+    # 3. Reset LoRA + free cache -> Sculpt Head B (Takeover) with Circuit Orthogonal Basis + Joint SFT/DPO
+    del opt_router, loss_and_grad
     remove_lora_layers(model)
+    gc.collect()
     mx.clear_cache()
+    mx.reset_peak_memory()
     model.freeze()
     sculpted_keys = sculpt_takeover_lora_weights(
         model,
@@ -545,27 +704,54 @@ def train_dual_heads_mlx(
         scale=20.0,
         init_gain=0.025,
     )
-    opt_take = optim.AdamW(learning_rate=6e-5)
+    opt_take = optim.AdamW(learning_rate=5e-5)
     beta = 0.2
 
-    def _contrastive_loss_fn(m: Any, pos_ids: list[int], neg_ids: list[int], plen: int) -> Any:
-        lp_w = _sequence_logprob(m, pos_ids, plen)
-        lp_l = _sequence_logprob(m, neg_ids, plen)
-        dpo_margin = nn.softplus(-beta * (lp_w - lp_l))
-        return -0.5 * lp_w + dpo_margin
-
-    dpo_vg = nn.value_and_grad(model, _contrastive_loss_fn)
+    take_sft_vg = nn.value_and_grad(model, _sft_loss_fn)
+    lp_vg = nn.value_and_grad(model, _sequence_logprob)
     take_losses: list[float] = []
     for step in range(takeover_iters):
-        row = dpo_rows[step % len(dpo_rows)]
-        prompt = f"<|im_start|>user\n{row['prompt']}<|im_end|>\n<|im_start|>assistant\n"
-        pos_ids = tokenizer.encode(prompt + f"{row['chosen']}<|im_end|>")[:1024]
-        neg_ids = tokenizer.encode(prompt + f"{row['rejected']}<|im_end|>")[:1024]
-        plen = len(tokenizer.encode(prompt))
-        loss, grads = dpo_vg(model, pos_ids, neg_ids, plen)
-        opt_take.update(model, grads)
-        mx.eval(loss, model.parameters(), opt_take.state)
-        take_losses.append(round(float(loss.item()), 4))
+        if step % 2 == 0:
+            ids, plen = takeover_turns[(step // 2) % len(takeover_turns)]
+            loss, grads = take_sft_vg(model, ids, plen)
+            opt_take.update(model, grads)
+            mx.eval(loss, model.parameters(), opt_take.state)
+            loss_val = float(loss.item())
+            del grads, loss
+        else:
+            d_row = dpo_rows[(step // 2) % len(dpo_rows)]
+            prompt = f"<|im_start|>user\n{d_row['prompt']}<|im_end|>\n<|im_start|>assistant\n"
+            pos_ids = tokenizer.encode(prompt + f"{d_row['chosen']}<|im_end|>")[:384]
+            neg_ids = tokenizer.encode(prompt + f"{d_row['rejected']}<|im_end|>")[:384]
+            plen = len(tokenizer.encode(prompt))
+            # Sequential exact DPO gradient halves peak Metal activation memory on 16GB Macs
+            lp_w, g_w = lp_vg(model, pos_ids, plen)
+            mx.eval(lp_w, g_w)
+            lp_w_val = float(lp_w.item())
+            del lp_w
+            mx.clear_cache()
+
+            lp_l, g_l = lp_vg(model, neg_ids, plen)
+            mx.eval(lp_l, g_l)
+            lp_l_val = float(lp_l.item())
+            del lp_l
+            mx.clear_cache()
+
+            margin = lp_w_val - lp_l_val
+            sigma = 1.0 / (1.0 + math.exp(max(-30.0, min(30.0, beta * margin))))
+            w_coef = -0.5 - beta * sigma
+            l_coef = beta * sigma
+            grads = tree_map(lambda gw, gl: w_coef * gw + l_coef * gl, g_w, g_l)
+            opt_take.update(model, grads)
+            mx.eval(model.parameters(), opt_take.state)
+            loss_val = -0.5 * lp_w_val + float(np.logaddexp(0.0, -beta * margin))
+            del g_w, g_l, grads
+        take_losses.append(round(loss_val, 4))
+        mx.clear_cache()
+        if (step + 1) % 8 == 0 or step == takeover_iters - 1:
+            gc.collect()
+            peak_gb = round(mx.get_peak_memory() / (1024**3), 2) if hasattr(mx, "get_peak_memory") else 0.0
+            print(f"[dual-brain] takeover {step + 1}/{takeover_iters} loss={take_losses[-1]} peak_gb={peak_gb}", flush=True)
 
     _save_adapter(
         takeover_dir,
@@ -591,7 +777,7 @@ def train_dual_heads_mlx(
 
 
 class DualBrainEngine:
-    """Single shared 7B Metal base with <2ms hot-swap between Router & Circuit-Steered Takeover heads."""
+    """Single shared 7B Metal base with <5ms hot-swap between Router & Circuit-Steered Takeover heads."""
 
     def __init__(
         self,
@@ -600,7 +786,7 @@ class DualBrainEngine:
         tokenizer: Any,
         router_weights: dict[str, Any],
         takeover_weights: dict[str, Any],
-        steered_blocks: dict[int, CircuitSteeredBlock] | None = None,
+        steering_vecs: dict[int, Any] | None = None,
         steering_alpha: float = 0.28,
         model_name: str = "jarvis-qwen2.5-7b-dual",
     ) -> None:
@@ -610,8 +796,9 @@ class DualBrainEngine:
             "router": router_weights,
             "takeover": takeover_weights,
         }
-        self.steered_blocks = steered_blocks or {}
+        self.steering_vecs = steering_vecs or {}
         self.steering_alpha = float(steering_alpha)
+        self.forward_proxy = SteeredModelProxy(model, self.steering_vecs, alpha=0.0)
         self.model_name = model_name
         self.active_head = "router"
         self.last_switch_ms = 0.0
@@ -624,12 +811,14 @@ class DualBrainEngine:
         *,
         model_path: Path,
         dual_dir: Path,
-        steering_alpha: float = 0.28,
+        steering_alpha: float = 0.20,
     ) -> DualBrainEngine:
         import mlx.core as mx
         from mlx_lm import load
         from mlx_lm.tuner.utils import linear_to_lora_layers
 
+        if hasattr(mx, "set_cache_limit"):
+            mx.set_cache_limit(256 * 1024 * 1024)
         model, tokenizer = load(str(model_path))
         router_dir = Path(dual_dir) / "adapters" / "router"
         takeover_dir = Path(dual_dir) / "adapters" / "takeover"
@@ -641,24 +830,19 @@ class DualBrainEngine:
         takeover_w = dict(mx.load(str(takeover_dir / "adapters.safetensors")))
 
         selected_layers, by_layer = load_saved_circuits(dual_dir)
-        steered: dict[int, CircuitSteeredBlock] = {}
+        steering_vecs: dict[int, Any] = {}
         core_layers = getattr(getattr(model, "model", model), "layers", [])
         for l_idx in selected_layers:
             if 0 <= l_idx < len(core_layers) and l_idx in by_layer and len(by_layer[l_idx]) > 0:
-                # Primary steering axis combines orthogonalized truth + injection-shield vectors
-                basis = by_layer[l_idx]
-                combo = basis[0] + (0.65 * basis[1] if len(basis) > 1 else 0.0)
-                combo = (combo / max(1e-8, float(np.linalg.norm(combo)))).astype(np.float32)
-                wrapped = CircuitSteeredBlock(core_layers[l_idx], combo, alpha=0.0)
-                core_layers[l_idx] = wrapped
-                steered[l_idx] = wrapped
+                spec_vec = build_specialized_steering_vec(l_idx, by_layer[l_idx])
+                steering_vecs[l_idx] = mx.array(spec_vec.reshape(1, 1, -1), dtype=mx.float16)
 
         return cls(
             model=model,
             tokenizer=tokenizer,
             router_weights=router_w,
             takeover_weights=takeover_w,
-            steered_blocks=steered,
+            steering_vecs=steering_vecs,
             steering_alpha=steering_alpha,
         )
 
@@ -669,9 +853,7 @@ class DualBrainEngine:
         weights = list(self.adapters[head].items())
         if weights:
             self.model.load_weights(weights, strict=False)
-        target_alpha = self.steering_alpha if head == "takeover" else 0.0
-        for blk in self.steered_blocks.values():
-            blk.alpha = target_alpha
+        self.forward_proxy.alpha = self.steering_alpha if head == "takeover" else 0.0
         self.active_head = head
         self.last_switch_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         return self.last_switch_ms
@@ -686,7 +868,7 @@ class DualBrainEngine:
         explicit_head: str | None = None,
     ) -> dict[str, Any]:
         from mlx_lm import generate
-        from mlx_lm.sample_utils import make_sampler
+        from mlx_lm.sample_utils import make_logits_processors, make_sampler
 
         head = should_activate_takeover(messages, tools=tools, explicit_head=explicit_head)
         with self._lock:
@@ -699,14 +881,22 @@ class DualBrainEngine:
                 add_generation_prompt=True,
             )
             sampler = make_sampler(temp=float(temperature))
+            logits_processors = make_logits_processors(repetition_penalty=1.12, repetition_context_size=24)
             raw_text = generate(
-                self.model,
+                self.forward_proxy,
                 self.tokenizer,
                 prompt=prompt,
                 max_tokens=max_tokens,
                 sampler=sampler,
+                logits_processors=logits_processors,
                 verbose=False,
             )
+            try:
+                import mlx.core as mx
+
+                mx.clear_cache()
+            except Exception:
+                pass
 
         prose, parsed_calls = parse_hermes_tool_calls(raw_text)
         msg_obj: dict[str, Any] = {"role": "assistant", "content": prose or None}
@@ -738,7 +928,7 @@ class DualBrainEngine:
             "model": self.model_name,
             "active_head": self.active_head,
             "last_switch_ms": self.last_switch_ms,
-            "steered_layers": sorted(self.steered_blocks.keys()),
+            "steered_layers": sorted(self.steering_vecs.keys()),
             "steering_alpha": self.steering_alpha,
             "available_heads": sorted(self.adapters.keys()),
         }
@@ -749,7 +939,7 @@ def make_dual_brain_http_server(
     *,
     host: str = "127.0.0.1",
     port: int = 8088,
-) -> ThreadingHTTPServer:
+) -> HTTPServer:
     """Serve OpenAI-compatible /v1/chat/completions over the shared-base DualBrainEngine."""
 
     class _Handler(BaseHTTPRequestHandler):
@@ -763,6 +953,50 @@ def make_dual_brain_http_server(
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+
+        def _send_sse(self, out: dict[str, Any]) -> None:
+            msg = out["choices"][0]["message"]
+            finish_reason = out["choices"][0]["finish_reason"]
+            delta: dict[str, Any] = {"role": "assistant"}
+            if msg.get("content") is not None:
+                delta["content"] = msg["content"]
+            if msg.get("tool_calls"):
+                delta["tool_calls"] = [
+                    {
+                        "index": idx,
+                        "id": tc["id"],
+                        "type": tc.get("type", "function"),
+                        "function": tc["function"],
+                    }
+                    for idx, tc in enumerate(msg["tool_calls"])
+                ]
+            chunk1 = {
+                "id": out["id"],
+                "object": "chat.completion.chunk",
+                "created": out["created"],
+                "model": out["model"],
+                "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+            }
+            chunk2 = {
+                "id": out["id"],
+                "object": "chat.completion.chunk",
+                "created": out["created"],
+                "model": out["model"],
+                "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+                "usage": out.get("usage"),
+                "jarvis_meta": out.get("jarvis_meta"),
+            }
+            payload = (
+                f"data: {json.dumps(chunk1, ensure_ascii=False)}\n\n"
+                f"data: {json.dumps(chunk2, ensure_ascii=False)}\n\n"
+                "data: [DONE]\n\n"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
 
         def do_GET(self) -> None:  # noqa: N802
             if self.path == "/health":
@@ -784,13 +1018,20 @@ def make_dual_brain_http_server(
             except Exception:
                 self._send_json(400, {"error": "invalid json"})
                 return
-            out = engine.chat_completion(
-                messages=req.get("messages") or [],
-                tools=req.get("tools"),
-                max_tokens=int(req.get("max_tokens") or 512),
-                temperature=float(req.get("temperature") or 0.0),
-                explicit_head=req.get("brain_head"),
-            )
-            self._send_json(200, out)
+            try:
+                out = engine.chat_completion(
+                    messages=req.get("messages") or [],
+                    tools=req.get("tools"),
+                    max_tokens=min(int(req.get("max_tokens") or 512), 1024),
+                    temperature=float(req.get("temperature") or 0.0),
+                    explicit_head=req.get("brain_head"),
+                )
+            except Exception as exc:
+                self._send_json(500, {"error": f"{type(exc).__name__}: {exc}"})
+                return
+            if req.get("stream"):
+                self._send_sse(out)
+            else:
+                self._send_json(200, out)
 
-    return ThreadingHTTPServer((host, port), _Handler)
+    return HTTPServer((host, port), _Handler)
