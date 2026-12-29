@@ -187,6 +187,17 @@ def _http_health_ok(url: str) -> bool:
         return False
 
 
+def _config_primary_provider(cfg_path: Path | None) -> tuple[str, str]:
+    if cfg_path is None or not cfg_path.is_file():
+        return "vllm", ""
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        defaults = (raw.get("agents") or {}).get("defaults") or {}
+        return str(defaults.get("provider") or "auto").lower(), str(defaults.get("model") or "")
+    except Exception:
+        return "vllm", ""
+
+
 def _run_terminal_activator(
     *,
     ws: Path,
@@ -196,16 +207,21 @@ def _run_terminal_activator(
     mic_device: str,
     hands_free: bool,
 ) -> None:
-    """Activate DualBrain (8088) + JarvisCore (8766) + Jane HUD (8767) and attach Terminal Voice HUD."""
+    """Activate configured brain + JarvisCore (8766) + Jane HUD (8767) and attach Terminal Voice HUD."""
     tcc = check_macos_tcc_readiness()
-    print(f"[terminal] Host={tcc.get('host_app')} | TCC={json.dumps(tcc)}", flush=True)
+    primary_provider, primary_model = _config_primary_provider(cfg_path)
+    needs_local_8088 = primary_provider in ("vllm", "dual_brain")
+    print(
+        f"[terminal] Host={tcc.get('host_app')} | Provider={primary_provider}:{primary_model or '-'} | TCC={json.dumps(tcc)}",
+        flush=True,
+    )
     log_dir = ws / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     spawned: list[subprocess.Popen[bytes]] = []
     log_handles: list[Any] = []
     hud_srv: Any = None
     try:
-        if not _http_health_ok("http://127.0.0.1:8088/health"):
+        if needs_local_8088 and not _http_health_ok("http://127.0.0.1:8088/health"):
             print("[terminal] Starting DualBrain 7B MLX server on 127.0.0.1:8088...", flush=True)
             db_log = (log_dir / "dual_brain.log").open("ab")
             log_handles.append(db_log)
@@ -234,7 +250,7 @@ def _run_terminal_activator(
                 if proc.poll() is not None:
                     raise RuntimeError(f"DualBrain server exited early (code={proc.returncode}); check {log_dir / 'dual_brain.log'}")
                 time.sleep(0.5)
-        else:
+        elif needs_local_8088:
             print("[terminal] DualBrain 7B (127.0.0.1:8088) already active — reusing.", flush=True)
 
         if not _http_health_ok(f"http://127.0.0.1:{port}/health"):

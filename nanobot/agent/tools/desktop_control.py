@@ -16,7 +16,14 @@ from nanobot.agent.tools.base import Tool, ToolResult
 from nanobot.agent.tools.context import RequestContext, ToolContext
 from nanobot.execution.verifier import PostConditionVerifier, VerifiedReceipt
 from nanobot.jarvis.desktop_profile import DesktopProfile
-from nanobot.security.permission_gate import GateStatus, PermissionGate
+from nanobot.jarvis.live_context import (
+    collect_live_desktop_state,
+    format_live_desktop_context,
+    invalidate_live_desktop_cache,
+    probe_live_ui_state,
+)
+from nanobot.runtime_context import RuntimeContextBlock, RuntimeContextProvider
+from nanobot.security.permission_gate import GateStatus, PermissionGate, tag_untrusted_text
 
 ExecLauncher = Callable[[list[str]], tuple[int, str]]
 
@@ -25,8 +32,13 @@ def _default_launcher(cmd: list[str], *, env: dict[str, str] | None = None) -> t
     merged_env = os.environ.copy() if env else None
     if merged_env is not None and env:
         merged_env.update(env)
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=8.0, check=False, env=merged_env)
-    return proc.returncode, (proc.stdout or proc.stderr or "").strip()
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=8.0, check=False, env=merged_env)
+        return proc.returncode, (proc.stdout or proc.stderr or "").strip()
+    except subprocess.TimeoutExpired:
+        return 124, f"command timed out after 8s: {cmd[0]}"
+    except OSError as exc:
+        return 1, str(exc)
 
 
 def _escape_sendkeys(text: str) -> str:
@@ -90,6 +102,22 @@ class DesktopControlTool(Tool):
     def set_context(self, ctx: RequestContext) -> None:
         self._req_ctx = ctx
 
+    def runtime_context_provider(self) -> RuntimeContextProvider:
+        async def _desktop_context(request: RequestContext) -> RuntimeContextBlock | None:
+            ws = request.workspace or self.workspace
+            state = await asyncio.to_thread(
+                collect_live_desktop_state,
+                ws,
+                request.original_user_text or "",
+                include_ui=True,
+                system_name=self._system,
+                launcher=self._custom_launcher,
+                use_cache=True,
+            )
+            return format_live_desktop_context(state)
+
+        return _desktop_context
+
     def normalize_params(self, params: dict[str, Any]) -> dict[str, Any]:
         """Repair common 3B-7B LLM parameter-name hallucinations before JSON schema validation."""
         out = dict(params)
@@ -122,8 +150,8 @@ class DesktopControlTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Execute safe cross-platform OS actions (open/close allowlisted apps like YouTube/WhatsApp/Gmail/Camera/Chrome/Edge, "
-            "open https URLs, focus_window, check_app_running, get_frontmost_app, volume_up/volume_down/mute, "
+            "Execute safe cross-platform OS actions (open/close/force_quit allowlisted apps like YouTube/WhatsApp/Gmail/Camera/Chrome/Edge, "
+            "open https URLs, focus_window, check_app_running, get_frontmost_app, inspect_ui, volume_up/volume_down/mute, "
             "screenshot, or type_text) and return a VerifiedReceipt confirming real execution."
         )
 
@@ -137,10 +165,12 @@ class DesktopControlTool(Tool):
                     "enum": [
                         "open_app",
                         "close_app",
+                        "force_quit_app",
                         "open_url",
                         "focus_window",
                         "check_app_running",
                         "get_frontmost_app",
+                        "inspect_ui",
                         "type_text",
                         "volume_up",
                         "volume_down",
@@ -197,6 +227,8 @@ class DesktopControlTool(Tool):
             })
 
         receipt = await asyncio.to_thread(self._execute_and_verify, action, target, press_enter)
+        if action in ("open_app", "close_app", "force_quit_app", "focus_window", "open_url", "type_text"):
+            invalidate_live_desktop_cache()
         self.verifier.record_receipt(
             receipt,
             user_prompt=user_prompt,
@@ -210,7 +242,40 @@ class DesktopControlTool(Tool):
         if action == "get_frontmost_app":
             return self.verifier.probe_frontmost_app()
 
-        if action in ("check_app_running", "open_app", "close_app", "focus_window", "open_url") and not target:
+        if action == "inspect_ui":
+            snap = probe_live_ui_state(
+                target_app=target,
+                max_scan=450,
+                max_items=60,
+                include_ui=True,
+                system_name=self._system,
+                launcher=self._custom_launcher,
+                cache_ttl_sec=0.0,
+            )
+            payload = {
+                "frontmost_app": snap.get("frontmost_app"),
+                "running_apps": snap.get("running_apps"),
+                "untrusted_ui": tag_untrusted_text(
+                    "inspect_ui",
+                    json.dumps(
+                        {
+                            "frontmost_window": snap.get("frontmost_window"),
+                            "active_url": snap.get("active_url"),
+                            "ui_elements": snap.get("ui_elements"),
+                        },
+                        ensure_ascii=False,
+                    ),
+                ),
+            }
+            return VerifiedReceipt(
+                ok=True,
+                tool_name=self.name,
+                action=action,
+                verified_by="live_accessibility_probe",
+                evidence=json.dumps(payload, ensure_ascii=False),
+            )
+
+        if action in ("check_app_running", "open_app", "close_app", "force_quit_app", "focus_window", "open_url") and not target:
             return VerifiedReceipt(
                 ok=False,
                 tool_name=self.name,
@@ -228,6 +293,12 @@ class DesktopControlTool(Tool):
             rc, out = self._close_app_cmd(target)
             return self.verifier.verify_command_receipt(
                 tool_name=self.name, action=action, return_code=rc, stdout_text=out or f"closed {target}"
+            )
+
+        if action == "force_quit_app":
+            rc, out = self._force_quit_app_cmd(target)
+            return self.verifier.verify_command_receipt(
+                tool_name=self.name, action=action, return_code=rc, stdout_text=out or f"force-quit {target}"
             )
 
         if action in ("open_app", "focus_window"):
@@ -336,6 +407,28 @@ class DesktopControlTool(Tool):
             )
         cmd_target = self.profile.resolve_app_command("Linux", target)
         return self._run_cmd(["pkill", "-x", Path(cmd_target).name])
+
+    def _force_quit_app_cmd(self, target: str) -> tuple[int, str]:
+        if self._system == "Darwin":
+            app = self.profile.resolve_app_command("Darwin", target)
+            rc, out = self._run_cmd(["pkill", "-9", "-ix", app])
+            if rc != 0:
+                rc2, out2 = self._run_cmd(["pkill", "-9", "-f", f"{app}.app/Contents/MacOS"])
+                if rc2 == 0:
+                    return 0, f"force-quit {app}"
+                check_rc, _ = self._run_cmd(["pgrep", "-ix", app])
+                if check_rc != 0:
+                    return 0, out2 or out or f"closed/not running: {app}"
+            return rc, out or f"force-quit {app}"
+        if self._system == "Windows":
+            cmd_target = self.profile.resolve_app_command("Windows", target)
+            ps = "Stop-Process -Name $env:NANOBOT_TARGET_APP -Force -ErrorAction SilentlyContinue"
+            return self._run_cmd(
+                ["powershell", "-NoProfile", "-Command", ps],
+                env={"NANOBOT_TARGET_APP": Path(cmd_target).stem},
+            )
+        cmd_target = self.profile.resolve_app_command("Linux", target)
+        return self._run_cmd(["pkill", "-9", "-x", Path(cmd_target).name])
 
     def _focus_window_cmd(self, target: str) -> tuple[int, str]:
         if self._system == "Darwin":

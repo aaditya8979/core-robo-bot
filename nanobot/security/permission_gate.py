@@ -79,6 +79,7 @@ ALLOWED_APPS: frozenset[str] = frozenset({
 ALLOWED_SYSTEM_ACTIONS: frozenset[str] = frozenset({
     "open_app",
     "close_app",
+    "force_quit_app",
     "open_url",
     "focus_window",
     "type_text",
@@ -88,6 +89,7 @@ ALLOWED_SYSTEM_ACTIONS: frozenset[str] = frozenset({
     "screenshot",
     "check_app_running",
     "get_frontmost_app",
+    "inspect_ui",
 })
 
 BLOCKED_SHELL_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -216,9 +218,9 @@ class PermissionGate:
             action = str(params.get("action") or "").strip().lower()
             if action not in ALLOWED_SYSTEM_ACTIONS:
                 return RiskTier.TIER_3_HARD_DENY, f"Unsupported desktop_control action: {action!r}"
-            if action in ("check_app_running", "get_frontmost_app", "screenshot"):
+            if action in ("check_app_running", "get_frontmost_app", "screenshot", "inspect_ui"):
                 return RiskTier.TIER_0_READ, None
-            if action in ("open_app", "focus_window", "close_app"):
+            if action in ("open_app", "focus_window", "close_app", "force_quit_app"):
                 app = self._normalize_app_target(str(params.get("target") or ""))
                 allowed = ALLOWED_APPS | {
                     self._normalize_app_target(str(a)) for a in (extra_allowed_apps or ()) if str(a).strip()

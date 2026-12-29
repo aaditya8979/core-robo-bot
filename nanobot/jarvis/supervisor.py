@@ -19,9 +19,12 @@ from nanobot.agent.tools.registry import is_tool_error_result
 from nanobot.jarvis.desktop_profile import DesktopProfile
 from nanobot.jarvis.fast_router import (
     is_conversational_noop,
+    is_general_faq_query,
     is_time_or_date_query,
+    match_deictic_app_action,
     match_fast_path,
 )
+from nanobot.jarvis.live_context import collect_live_desktop_state
 from nanobot.security.permission_gate import GateStatus, PermissionGate
 
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
@@ -114,7 +117,7 @@ _READ_ONLY_MAIL_RE = re.compile(
     re.IGNORECASE,
 )
 _WRITE_OR_SEND_RE = re.compile(
-    r"(?:^\s*(?:message|whatsapp|e?mail|mail|dm|text|forward|reply)\b|"
+    r"(?:^\s*(?:message|whatsapp|e?mail|mail|dm|text|forward)\b|"
     r"\b(?:reply\s+(?:to|karo|bhej)|send\s+(?:a\s+|an\s+|the\s+)?(?:message|email|mail|whatsapp|text|dm|reply)|"
     r"bhej(?:o|\s+do)|forward\s+(?:the|this|that|it)|"
     r"whatsapp\s+(?:karo|bhejo)|message\s+(?:karo|bhejo|my))\b)",
@@ -804,7 +807,7 @@ class CognitiveSupervisor:
                     raw = await tools.execute("desktop_control", {"action": "check_app_running", "target": target})
                 return True, self._format_cat1_reply(fast.args, raw), "cat1_fast"
 
-        # 1b. Pure greetings / Whisper silence noise / local clock queries avoid LLM hallucinations
+        # 1b. Pure greetings / Whisper silence noise / local clock / general FAQ / live status avoid LLM hallucinations
         noop_kind = is_conversational_noop(user_text)
         if noop_kind == "greeting":
             return (
@@ -821,6 +824,43 @@ class CognitiveSupervisor:
         if clock_kind == "date":
             now = datetime.now()
             return True, f"Today is {now.strftime('%A, %d %B %Y')}.", "cat0_date"
+
+        faq_kind = is_general_faq_query(user_text)
+        if faq_kind == "identity":
+            return (
+                True,
+                "I am Jane, your real-time desktop and voice assistant powered by fast local controls and Gemini 3.5 Flash-Lite.",
+                "cat0_identity",
+            )
+        if faq_kind == "capabilities":
+            return (
+                True,
+                "I can open, close, or force-quit apps, control volume and screenshots, inspect your active window UI, search email, and run confirmed shell or messaging tasks.",
+                "cat0_capabilities",
+            )
+        if faq_kind == "active_app":
+            live = await asyncio.to_thread(
+                collect_live_desktop_state,
+                self.db_path.parent,
+                user_text,
+                include_ui=False,
+                use_cache=False,
+            )
+            front = str(live.get("frontmost_app") or "").strip() or "unknown"
+            apps = [str(a) for a in (live.get("running_apps") or []) if str(a).strip()]
+            apps_txt = f" Open apps: {', '.join(apps)}." if apps else ""
+            return True, f"Your active application is {front}.{apps_txt}", "cat0_active_app"
+
+        # 1c. Deictic 'close this app' / 'force quit this app' resolves active frontmost app locally
+        deictic_action = match_deictic_app_action(user_text)
+        if fast_path_enabled and deictic_action and tools.has("desktop_control"):
+            front_raw = str(await tools.execute("desktop_control", {"action": "get_frontmost_app"}))
+            front_json = TurnLedger._try_parse_json(front_raw) or {}
+            front_target = str(front_json.get("evidence") or "").strip()
+            if front_target and front_target.lower() not in ("unknown", "none"):
+                act_args = {"action": deictic_action, "target": front_target}
+                act_raw = await tools.execute("desktop_control", act_args)
+                return True, self._format_cat1_reply(act_args, act_raw), "cat1_deictic"
 
         # 2. Pre-LLM Ambiguity Gate (0 LLM) before guessing targets
         clarification = self._check_pre_llm_ambiguity(user_text)
@@ -942,6 +982,11 @@ class CognitiveSupervisor:
             return f"Opened {target}."
         if action == "close_app":
             return f"Closed {target}."
+        if action == "force_quit_app":
+            return f"Force-quit {target}."
+        if action == "inspect_ui":
+            ev = str((parsed or {}).get("evidence") or "").strip()
+            return f"Inspected UI: {ev[:180]}" if ev else "Inspected active UI."
         if action == "focus_window":
             return f"Focused {target}."
         if action == "open_url":

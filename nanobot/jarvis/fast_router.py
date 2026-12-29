@@ -22,6 +22,9 @@ _OPEN_VERBS = (
     r"(?:open|or\s+fun|ofen|launch|start|kholo|khol|kolho|kolo|khulo|kholu|"
     r"khol\s+do|chalu\s+(?:karo?|kar\s+do)|chalao|run)"
 )
+_FORCE_QUIT_VERBS = (
+    r"(?:force[\s\-]+quit|force[\s\-]+close|force[\s\-]+kill|kill\s+(?:the\s+)?app)"
+)
 _CLOSE_VERBS = (
     r"(?:close|quit|exit|bandh?\s+(?:karo?|kar\s+do)|band\s+kar|kill)"
 )
@@ -71,18 +74,19 @@ _APP_PATTERNS: tuple[tuple[re.Pattern[str], str, str], ...] = tuple(
     [
         (
             re.compile(
-                rf"\b{_OPEN_VERBS}\s+{alias}\b|\b{alias}\s+{_OPEN_VERBS}\b",
+                rf"\b{_FORCE_QUIT_VERBS}\s+{alias}(?:\s+(?:app|application))?\b|\b{alias}(?:\s+(?:app|application))?\s+{_FORCE_QUIT_VERBS}\b",
                 re.IGNORECASE,
             ),
-            "open_app",
+            "force_quit_app",
             canonical,
         )
-        for alias, canonical, _ in _APP_SPECS
+        for alias, canonical, allow_close in _APP_SPECS
+        if allow_close
     ]
     + [
         (
             re.compile(
-                rf"\b{_CLOSE_VERBS}\s+{alias}\b|\b{alias}\s+{_CLOSE_VERBS}\b",
+                rf"\b{_CLOSE_VERBS}\s+{alias}(?:\s+(?:app|application))?\b|\b{alias}(?:\s+(?:app|application))?\s+{_CLOSE_VERBS}\b",
                 re.IGNORECASE,
             ),
             "close_app",
@@ -91,10 +95,33 @@ _APP_PATTERNS: tuple[tuple[re.Pattern[str], str, str], ...] = tuple(
         for alias, canonical, allow_close in _APP_SPECS
         if allow_close
     ]
+    + [
+        (
+            re.compile(
+                rf"\b{_OPEN_VERBS}\s+{alias}(?:\s+(?:app|application))?\b|\b{alias}(?:\s+(?:app|application))?\s+{_OPEN_VERBS}\b",
+                re.IGNORECASE,
+            ),
+            "open_app",
+            canonical,
+        )
+        for alias, canonical, _ in _APP_SPECS
+    ]
 )
 
 _ARTICLE_BETWEEN_VERB_RE = re.compile(
-    rf"\b({_OPEN_VERBS}|{_CLOSE_VERBS})\s+(?:the|my|this|that|a|an|app)\s+",
+    rf"\b({_FORCE_QUIT_VERBS}|{_OPEN_VERBS}|{_CLOSE_VERBS})\s+(?:the|my|this|that|a|an|app)\s+",
+    re.IGNORECASE,
+)
+_OR_FORCE_QUIT_RE = re.compile(
+    r"\b(?:close|quit|exit)\s+or\s+(force[\s\-]+(?:quit|close|kill))\b",
+    re.IGNORECASE,
+)
+_DEICTIC_FORCE_QUIT_RE = re.compile(
+    rf"^{_FORCE_QUIT_VERBS}\s+(?:this|the\s+current|current|active)?\s*(?:app|application|window)[\s,!?.]*$",
+    re.IGNORECASE,
+)
+_DEICTIC_CLOSE_RE = re.compile(
+    rf"^{_CLOSE_VERBS}\s+(?:this|the\s+current|current|active)\s+(?:app|application|window)[\s,!?.]*$",
     re.IGNORECASE,
 )
 
@@ -128,6 +155,19 @@ _TIME_QUERY_RE = re.compile(
 _DATE_QUERY_RE = re.compile(
     r"^(?:what(?:'s|\s+is)\s+(?:the\s+|today'?s\s+)date|which\s+day\s+is\s+(?:it|today)|"
     r"what\s+day\s+is\s+(?:it|today)|aaj\s+(?:kya\s+din|kaun\s+sa\s+din|ki\s+tarikh)\s+hai)[\s,!?.]*$",
+    re.IGNORECASE,
+)
+_IDENTITY_FAQ_RE = re.compile(
+    r"^(?:who\s+are\s+you|what(?:'s|\s+is)\s+your\s+name|introduce\s+yourself|tum\s+kaun\s+ho|aap\s+kaun\s+hain)[\s,!?.]*$",
+    re.IGNORECASE,
+)
+_CAPABILITIES_FAQ_RE = re.compile(
+    r"^(?:what\s+can\s+you\s+do|help(?:\s+me)?|show\s+commands|kya\s+kar\s+sakte\s+ho)[\s,!?.]*$",
+    re.IGNORECASE,
+)
+_ACTIVE_APP_FAQ_RE = re.compile(
+    r"^(?:which\s+app\s+is\s+open|what\s+app\s+is\s+(?:open|active)|what(?:'s|\s+is)\s+my\s+active\s+(?:app|window)|"
+    r"kaun\s+sa\s+app\s+khula\s+hai)[\s,!?.]*$",
     re.IGNORECASE,
 )
 
@@ -166,6 +206,33 @@ def is_time_or_date_query(user_text: str) -> str | None:
         return "time"
     if _DATE_QUERY_RE.match(cleaned):
         return "date"
+    return None
+
+
+def is_general_faq_query(user_text: str) -> str | None:
+    """Return 'identity', 'capabilities', or 'active_app' for pre-prepared zero-LLM answers."""
+    cleaned = _normalize_fast_query(user_text)
+    if not cleaned:
+        return None
+    if _IDENTITY_FAQ_RE.match(cleaned):
+        return "identity"
+    if _CAPABILITIES_FAQ_RE.match(cleaned):
+        return "capabilities"
+    if _ACTIVE_APP_FAQ_RE.match(cleaned):
+        return "active_app"
+    return None
+
+
+def match_deictic_app_action(user_text: str) -> str | None:
+    """Match 'force quit this app' or 'close this app' when referring to the frontmost window."""
+    cleaned = _normalize_fast_query(user_text)
+    if not cleaned:
+        return None
+    cleaned = _OR_FORCE_QUIT_RE.sub(r"\1", cleaned)
+    if _DEICTIC_FORCE_QUIT_RE.match(cleaned):
+        return "force_quit_app"
+    if _DEICTIC_CLOSE_RE.match(cleaned):
+        return "close_app"
     return None
 
 
@@ -218,6 +285,7 @@ def match_fast_path(
 
     # Strip intra-clause Whisper punctuation cleanly after URL check
     text = re.sub(r"[,;]+|\.(?=\s|$)", " ", text)
+    text = _OR_FORCE_QUIT_RE.sub(r"\1", text)
     text = _ARTICLE_BETWEEN_VERB_RE.sub(r"\1 ", text)
     text = re.sub(r"\s+", " ", text).strip()
     if len(text) > 80:

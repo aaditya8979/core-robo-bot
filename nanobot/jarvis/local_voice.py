@@ -77,7 +77,7 @@ def format_terminal_hud(state: str, detail: str = "") -> str:
         "standby": "\033[96m● STANDBY [Say 'Hey Jane']\033[0m",
         "awake": "\033[92m● LISTENING [Jane Awake]\033[0m",
         "transcribing": "\033[94m● TRANSCRIBING [Whisper]\033[0m",
-        "thinking": "\033[93m● THINKING [DualBrain 7B]\033[0m",
+        "thinking": "\033[93m● THINKING [Jane Brain]\033[0m",
         "speaking": "\033[95m● SPEAKING [Mac Audio]\033[0m",
     }
     tag = badges.get(state, f"● {state.upper()}")
