@@ -65,6 +65,7 @@ def build_jarvis_config_dict(
                 "top_k_max_tools": 8,
                 "compact_system_prompt": True,
                 "cognitive_supervisor": True,
+                "idleCompactAfterMinutes": 0,
                 "fallback_models": fallbacks,
             }
         },
@@ -102,7 +103,7 @@ def build_jarvis_config_dict(
             "enforce_external_message_gate": True,
             "exec": {
                 "enable": True,
-                "max_runtime": 30,
+                "max_runtime": 300,
             },
         },
     }

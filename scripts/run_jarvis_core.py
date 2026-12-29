@@ -6,6 +6,11 @@ import argparse
 import asyncio
 import json
 import re
+import socket
+import subprocess
+import sys
+import threading
+import time
 from contextlib import suppress
 from pathlib import Path
 
@@ -172,6 +177,92 @@ def _print_workspace_stats(workspace: Path) -> None:
     print(json.dumps(report, indent=2))
 
 
+def _port_open(host: str, port: int) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=1.0):
+            return True
+    except OSError:
+        return False
+
+
+def _run_terminal_activator(
+    *,
+    ws: Path,
+    cfg_path: Path | None,
+    port: int,
+    ui_port: int,
+    mic_device: str,
+    hands_free: bool,
+) -> None:
+    """Activate DualBrain (8088) + JarvisCore (8766) + Jane HUD (8767) and attach Terminal Voice HUD."""
+    spawned: list[subprocess.Popen[bytes]] = []
+    try:
+        if not _port_open("127.0.0.1", 8088):
+            print("[terminal] Starting DualBrain 7B MLX server on 127.0.0.1:8088...", flush=True)
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-u",
+                    str(Path(__file__).resolve().parent / "build_dual_brain.py"),
+                    "--action",
+                    "serve",
+                    "--model-path",
+                    str(ws / "models" / "qwen2.5-7b-4bit"),
+                    "--out-dir",
+                    str(ws / "dual_brain"),
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    "8088",
+                ]
+            )
+            spawned.append(proc)
+            deadline = time.time() + 45.0
+            while time.time() < deadline and not _port_open("127.0.0.1", 8088):
+                time.sleep(0.5)
+        else:
+            print("[terminal] DualBrain 7B (127.0.0.1:8088) already active — reusing.", flush=True)
+
+        if not _port_open("127.0.0.1", port):
+            print(f"[terminal] Starting JarvisCore Brain + Whisper STT on 127.0.0.1:{port}...", flush=True)
+            cmd = [
+                sys.executable,
+                "-u",
+                str(Path(__file__).resolve()),
+                "--serve-brain",
+                "--port",
+                str(port),
+                "--workspace",
+                str(ws),
+            ]
+            if cfg_path is not None:
+                cmd.extend(["--config", str(cfg_path)])
+            spawned.append(subprocess.Popen(cmd))
+            deadline = time.time() + 20.0
+            while time.time() < deadline and not _port_open("127.0.0.1", port):
+                time.sleep(0.3)
+        else:
+            print(f"[terminal] JarvisCore Bridge (127.0.0.1:{port}) already active — reusing.", flush=True)
+
+        if not _port_open("127.0.0.1", ui_port):
+            hud_srv = make_jane_hud_server(host="127.0.0.1", port=ui_port, ws_url=f"ws://127.0.0.1:{port}")
+            threading.Thread(target=hud_srv.serve_forever, daemon=True).start()
+            print(f"[terminal] Jane Web HUD also live at http://127.0.0.1:{ui_port}", flush=True)
+
+        asyncio.run(
+            run_local_voice_client(
+                ws_url=f"ws://127.0.0.1:{port}",
+                mic_device=mic_device,
+                hands_free=hands_free,
+                wake_word="jane",
+            )
+        )
+    finally:
+        for p in spawned:
+            if p.poll() is None:
+                p.terminate()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run JarvisCore utilities & ESP32 Voice Brain Bridge")
     parser.add_argument("--init-config", help="Write starter config JSON to target path and exit")
@@ -182,6 +273,7 @@ def main() -> None:
     parser.add_argument("--pending", action="store_true", help="Print active pending Tier-2 tickets and exit")
     parser.add_argument("--show-audit", action="store_true", help="Print recent PermissionGate audit decisions and exit")
     parser.add_argument("--config", help="Path to nanobot/jarvis JSON config file")
+    parser.add_argument("--terminal", action="store_true", help="One-command terminal activator: ensures 8088/8766/8767 are live and opens Terminal Jane HUD")
     parser.add_argument("--serve-brain", action="store_true", help="Run full AgentLoop Brain + ESP32 bridge daemon")
     parser.add_argument("--local-voice", action="store_true", help="Use local computer microphone & speaker instead of ESP32")
     parser.add_argument("--jane-ui", action="store_true", help="Serve visible 'Hey Jane' Wake-Word Voice HUD web UI")
@@ -231,8 +323,18 @@ def main() -> None:
         print(json.dumps(PermissionGate(ws / "jarvis_state.db").list_audit(limit=25), indent=2))
         return
 
-    cfg_path = Path(args.config) if args.config else None
+    cfg_path = Path(args.config) if args.config else Path("config.jarvis.local.json")
     try:
+        if args.terminal:
+            _run_terminal_activator(
+                ws=ws,
+                cfg_path=cfg_path if cfg_path.is_file() else None,
+                port=args.port,
+                ui_port=args.ui_port,
+                mic_device=args.mic_device,
+                hands_free=bool(args.hands_free),
+            )
+            return
         if args.jane_ui:
             srv = make_jane_hud_server(host="127.0.0.1", port=args.ui_port, ws_url=args.ws_url)
             print(f"Jane Voice HUD live on http://127.0.0.1:{args.ui_port} (ws={args.ws_url})", flush=True)

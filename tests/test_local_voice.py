@@ -7,8 +7,14 @@ from unittest.mock import patch
 
 import pytest
 
-from nanobot.jarvis.esp32_bridge import default_local_stt, pcm16_to_wav_bytes
-from nanobot.jarvis.local_voice import mic_capture_command, pcm16_rms, play_pcm16_speaker
+from nanobot.bus.queue import MessageBus
+from nanobot.jarvis.esp32_bridge import ESP32VoiceBridge, default_local_stt, pcm16_to_wav_bytes
+from nanobot.jarvis.local_voice import (
+    format_terminal_hud,
+    mic_capture_command,
+    pcm16_rms,
+    play_pcm16_speaker,
+)
 
 
 def test_pcm16_rms_and_mic_command() -> None:
@@ -65,3 +71,22 @@ async def test_play_pcm16_speaker_invokes_afplay_on_macos() -> None:
     assert ok is True
     assert Path(mock_run.call_args.args[0][0]).name == "afplay"
     assert json.dumps({"ok": ok})
+
+
+@pytest.mark.asyncio
+async def test_bridge_transcribe_only_does_not_publish_before_wake_word() -> None:
+    bus = MessageBus()
+
+    async def _fake_stt(_wav: Path) -> str:
+        return "Hey Jane, YouTube kholo"
+
+    bridge = ESP32VoiceBridge(bus, transcribe_fn=_fake_stt)
+    await bridge.handle_text_frame("dev1", json.dumps({"type": "hello", "device_id": "dev1"}))
+    await bridge.handle_text_frame("dev1", json.dumps({"type": "listen", "state": "start"}))
+    bridge._buffers["dev1"].extend(b"\x20\x05" * 1600)
+
+    stt = await bridge.handle_text_frame("dev1", json.dumps({"type": "listen", "state": "stop", "transcribe_only": True}))
+    assert stt == {"type": "stt", "text": "Hey Jane, YouTube kholo"}
+    assert bus.inbound.qsize() == 0
+    assert "STANDBY" in format_terminal_hud("standby")
+    assert "LISTENING" in format_terminal_hud("awake")

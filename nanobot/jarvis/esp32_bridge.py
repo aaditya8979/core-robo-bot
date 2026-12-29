@@ -324,7 +324,8 @@ class ESP32VoiceBridge:
                 self._buffers[device_id].clear()
                 return {"type": "listen_ack", "state": "recording"}
             if state == "stop":
-                transcript = await self._flush_audio_buffer(device_id)
+                publish = not bool(msg.get("transcribe_only", False))
+                transcript = await self._flush_audio_buffer(device_id, publish=publish)
                 return {"type": "stt", "text": transcript}
             if state == "cancel":
                 self._buffers.pop(device_id, None)
@@ -361,7 +362,7 @@ class ESP32VoiceBridge:
 
         return {"type": "ignored", "received_type": msg_type}
 
-    async def _flush_audio_buffer(self, device_id: str) -> str:
+    async def _flush_audio_buffer(self, device_id: str, *, publish: bool = True) -> str:
         pcm = bytes(self._buffers.pop(device_id, b""))
         if not pcm or self.transcribe_fn is None:
             return ""
@@ -384,7 +385,7 @@ class ESP32VoiceBridge:
             wav_path = Path(td) / "utterance.wav"
             wav_path.write_bytes(wav_bytes)
             transcript = (await self.transcribe_fn(wav_path)).strip()
-        if transcript:
+        if transcript and publish:
             await self._publish_transcript(device_id, transcript)
         return transcript
 

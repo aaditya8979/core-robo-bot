@@ -122,7 +122,7 @@ DEFAULT_TOOL_TIERS: dict[str, RiskTier] = {
     "whatsapp_send": RiskTier.TIER_2_EXTERNAL_CONFIRM,
 }
 
-DEFAULT_TICKET_TTL_SEC = 90.0
+DEFAULT_TICKET_TTL_SEC = 600.0
 
 
 def tag_untrusted_text(source: str, content: str) -> str:

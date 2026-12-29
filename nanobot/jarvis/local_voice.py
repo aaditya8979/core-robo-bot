@@ -17,8 +17,21 @@ from typing import Any
 import websockets
 
 from nanobot.jarvis.esp32_bridge import pcm16_to_wav_bytes
+from nanobot.jarvis.jane_hud import parse_wake_utterance
 
 _CHUNK_BYTES = 16000 * 2 // 10  # 100ms of 16kHz 16-bit mono PCM (3200 bytes)
+
+
+def format_terminal_hud(state: str, detail: str = "") -> str:
+    """Render a high-contrast visible Terminal HUD status badge for Jane."""
+    badges = {
+        "standby": "\033[96m● STANDBY [Say 'Hey Jane']\033[0m",
+        "awake": "\033[92m● LISTENING [Jane Awake]\033[0m",
+        "thinking": "\033[93m● THINKING [DualBrain 7B]\033[0m",
+        "speaking": "\033[95m● SPEAKING [Mac Audio]\033[0m",
+    }
+    tag = badges.get(state, f"● {state.upper()}")
+    return f"[JANE HUD] {tag}" + (f" — {detail}" if detail else "")
 
 
 def pcm16_rms(pcm_bytes: bytes) -> float:
@@ -236,25 +249,44 @@ async def _record_vad_utterance(
     return b"".join(utterance)
 
 
-async def _await_tts_and_speak(ws: Any) -> None:
-    """Wait for JarvisCore TTS text + PCM payload and play it on local Mac speaker."""
+async def _await_tts_and_speak(ws: Any) -> str | None:
+    """Wait for JarvisCore TTS text + PCM payload, speak via Mac speaker, and return any ticket_id."""
     while True:
         pkt = await asyncio.wait_for(ws.recv(), timeout=120.0)
         if isinstance(pkt, bytes):
+            print(format_terminal_hud("speaking"), flush=True)
             await play_pcm16_speaker(pkt)
-            return
+            return None
         obj = json.loads(pkt)
         msg_type = obj.get("type")
         if msg_type == "tts":
             text = str(obj.get("text") or "").strip()
-            print(f"Jarvis: {text}", flush=True)
+            ticket_id = str(obj.get("ticket_id")) if obj.get("ticket_id") else None
+            print(format_terminal_hud("speaking", text), flush=True)
             try:
                 nxt = await asyncio.wait_for(ws.recv(), timeout=6.0)
                 if isinstance(nxt, bytes):
                     await play_pcm16_speaker(nxt)
             except asyncio.TimeoutError:
                 pass
-            return
+            return ticket_id
+
+
+async def _handle_ticket_prompt(ws: Any, ticket_id: str | None) -> None:
+    """Offer instant inline Terminal approval/rejection for Tier-2 system actions."""
+    if not ticket_id:
+        return
+    ans = (await asyncio.to_thread(input, f"[JANE] Approve system action (ticket {ticket_id})? [y/N]: ")).strip().lower()
+    approved = ans in {"y", "yes", "haan", "ok", "approve"}
+    await ws.send(json.dumps({"type": "confirm_ticket", "ticket_id": ticket_id, "approved": approved}))
+    _ = await ws.recv()
+    if approved:
+        print(format_terminal_hud("thinking", f"Executing approved ticket {ticket_id}"), flush=True)
+        await ws.send(json.dumps({"type": "text_command", "text": f"Approved ticket {ticket_id}, execute now."}))
+        _ = await ws.recv()
+        await _await_tts_and_speak(ws)
+    else:
+        print(f"[JANE] Ticket {ticket_id} rejected.", flush=True)
 
 
 async def run_local_voice_client(
@@ -262,28 +294,39 @@ async def run_local_voice_client(
     ws_url: str = "ws://127.0.0.1:8766",
     mic_device: str = ":0",
     hands_free: bool = False,
+    wake_word: str | None = "jane",
     device_id: str = "mac_local_audio",
 ) -> None:
-    """Interactive Mac Microphone + Speaker client talking to JarvisCore over WebSocket."""
+    """Interactive Terminal Voice HUD + Mac Microphone/Speaker client connected to JarvisCore."""
+    awake = False
     async with websockets.connect(ws_url, open_timeout=10) as ws:
         await ws.send(json.dumps({"type": "hello", "device_id": device_id}))
         hello = json.loads(await ws.recv())
         print(
-            f"Connected Mac Audio ({hello.get('session_id')}) -> {ws_url} "
-            f"[{'hands-free VAD' if hands_free else 'push-to-talk / type'}]",
+            f"\n=== JANE TERMINAL ACTIVATED ({hello.get('session_id')}) ===\n"
+            f"Bridge: {ws_url} | Mode: {'Hands-Free VAD' if hands_free else 'Push-to-Talk + Typed'} | "
+            f"Wake Word: {wake_word or 'off'}\n"
+            "=========================================================",
             flush=True,
         )
 
+        async def _dispatch_command(cmd_text: str) -> None:
+            print(format_terminal_hud("thinking", cmd_text), flush=True)
+            await ws.send(json.dumps({"type": "text_command", "text": cmd_text}))
+            _ = await ws.recv()
+            tid = await _await_tts_and_speak(ws)
+            await _handle_ticket_prompt(ws, tid)
+
         while True:
             if hands_free:
-                print("\n[Listening on Mac microphone... Ctrl+C to exit]", flush=True)
+                print(format_terminal_hud("awake" if awake else "standby"), flush=True)
                 try:
                     pcm = await _record_vad_utterance(mic_device)
                 except RuntimeError as exc:
                     print(
-                        f"\nMic access error ({exc}).\n"
-                        "Allow Microphone access for your Terminal in System Settings -> Privacy & Security -> Microphone, "
-                        "or re-run without --hands-free.",
+                        f"\n[mic] {exc}\n"
+                        "Allow Microphone in System Settings -> Privacy & Security -> Microphone for your Terminal app, "
+                        "or run without --hands-free to type/talk interactively.",
                         flush=True,
                     )
                     return
@@ -293,32 +336,48 @@ async def run_local_voice_client(
                 _ = await ws.recv()
                 for offset in range(0, len(pcm), 8192):
                     await ws.send(pcm[offset : offset + 8192])
-                await ws.send(json.dumps({"type": "listen", "state": "stop"}))
+                await ws.send(json.dumps({"type": "listen", "state": "stop", "transcribe_only": bool(wake_word)}))
                 stt_resp = json.loads(await ws.recv())
                 transcript = str(stt_resp.get("text") or "").strip()
                 if not transcript:
-                    print("[whisper] Silence / unrecognized speech.", flush=True)
                     continue
                 print(f"You (mic): {transcript}", flush=True)
-                await _await_tts_and_speak(ws)
+                if wake_word:
+                    parsed = parse_wake_utterance(transcript, awake=awake)
+                    awake = bool(parsed["keep_awake"])
+                    if parsed["woke"] and not parsed["command"]:
+                        print(format_terminal_hud("awake", "Yes, listening."), flush=True)
+                        continue
+                    if parsed["command"]:
+                        await _dispatch_command(parsed["command"])
+                else:
+                    await _await_tts_and_speak(ws)
                 continue
 
-            line = await asyncio.to_thread(input, "\nPress [Enter] to speak (or type command / 'quit'): ")
+            print(format_terminal_hud("awake" if awake else "standby"), flush=True)
+            line = await asyncio.to_thread(input, "Press [Enter] to speak, or type command ('quit' to exit): ")
             text = line.strip()
             if text.lower() in {"quit", "exit"}:
                 return
             if text:
-                await ws.send(json.dumps({"type": "text_command", "text": text}))
-                _ = await ws.recv()
-                await _await_tts_and_speak(ws)
+                if wake_word:
+                    parsed = parse_wake_utterance(text, awake=True)
+                    cmd = parsed["command"] or text
+                    awake = bool(parsed["keep_awake"])
+                    if parsed["woke"] and not parsed["command"]:
+                        print(format_terminal_hud("awake", "Yes, listening."), flush=True)
+                        continue
+                    await _dispatch_command(cmd)
+                else:
+                    await _dispatch_command(text)
                 continue
 
-            print("[Recording... press Enter to send]", flush=True)
+            print(format_terminal_hud("awake", "Recording... press Enter to send"), flush=True)
             pcm = await _record_push_to_talk(mic_device)
             if len(pcm) < 3200:
                 print(
-                    "[No microphone audio captured — if macOS blocked mic access, allow Terminal in "
-                    "System Settings -> Privacy & Security -> Microphone, or type your command above.]",
+                    "[mic] No microphone audio captured. Allow Microphone access for Terminal in "
+                    "System Settings -> Privacy & Security -> Microphone, or type your command above.",
                     flush=True,
                 )
                 continue
@@ -326,11 +385,23 @@ async def run_local_voice_client(
             _ = await ws.recv()
             for offset in range(0, len(pcm), 8192):
                 await ws.send(pcm[offset : offset + 8192])
-            await ws.send(json.dumps({"type": "listen", "state": "stop"}))
+            await ws.send(json.dumps({"type": "listen", "state": "stop", "transcribe_only": bool(wake_word)}))
             stt_resp = json.loads(await ws.recv())
             transcript = str(stt_resp.get("text") or "").strip()
             if not transcript:
                 print("[whisper] Could not transcribe speech.", flush=True)
                 continue
             print(f"You (mic): {transcript}", flush=True)
-            await _await_tts_and_speak(ws)
+            if wake_word:
+                parsed = parse_wake_utterance(transcript, awake=awake)
+                awake = bool(parsed["keep_awake"])
+                if parsed["woke"] and not parsed["command"]:
+                    print(format_terminal_hud("awake", "Yes, listening."), flush=True)
+                    continue
+                if parsed["command"]:
+                    await _dispatch_command(parsed["command"])
+                else:
+                    print("[JANE] Say 'Hey Jane' before your command (or say 'Hey Jane' first).", flush=True)
+            else:
+                tid = await _await_tts_and_speak(ws)
+                await _handle_ticket_prompt(ws, tid)
