@@ -243,9 +243,9 @@ async def _record_push_to_talk(mic_device: str) -> bytes:
 async def _record_vad_utterance(
     mic_device: str,
     *,
-    rms_threshold: float = 420.0,
-    silence_ms: int = 1100,
-    max_ms: int = 12000,
+    rms_threshold: float = 400.0,
+    silence_ms: int = 1650,
+    max_ms: int = 16000,
 ) -> bytes:
     """Listen hands-free via Mac microphone until speech onset + trailing silence."""
     cmd = mic_capture_command(mic_device)

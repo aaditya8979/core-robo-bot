@@ -21,6 +21,7 @@ from nanobot.jarvis.live_context import (
     format_live_desktop_context,
     invalidate_live_desktop_cache,
     probe_live_ui_state,
+    run_mac_ax,
 )
 from nanobot.runtime_context import RuntimeContextBlock, RuntimeContextProvider
 from nanobot.security.permission_gate import GateStatus, PermissionGate, tag_untrusted_text
@@ -123,11 +124,16 @@ class DesktopControlTool(Tool):
         out = dict(params)
         if not str(out.get("target") or "").strip():
             out.pop("target", None)
-            for alias in ("app", "application", "url", "text", "query", "window", "name"):
+            for alias in ("app", "application", "url", "text", "query", "chat", "window", "name", "direction"):
                 val = out.pop(alias, None)
                 if val is not None and str(val).strip():
                     out["target"] = str(val).strip()
                     break
+        else:
+            app_prefix = str(out.pop("app", None) or out.pop("application", None) or "").strip()
+            act = str(out.get("action") or "").strip().lower()
+            if app_prefix and "::" not in str(out["target"]) and act in ("click_ui", "read_chat", "scroll_ui"):
+                out["target"] = f"{app_prefix}::{out['target']}"
         if "ticket_id" not in out and "ticket" in out:
             val = out.pop("ticket", None)
             if val is not None:
@@ -151,8 +157,8 @@ class DesktopControlTool(Tool):
     def description(self) -> str:
         return (
             "Execute safe cross-platform OS actions (open/close/force_quit allowlisted apps like YouTube/WhatsApp/Gmail/Camera/Chrome/Edge, "
-            "open https URLs, focus_window, check_app_running, get_frontmost_app, inspect_ui, volume_up/volume_down/mute, "
-            "screenshot, or type_text) and return a VerifiedReceipt confirming real execution."
+            "open https URLs, focus_window, check_app_running, get_frontmost_app, inspect_ui, click_ui, scroll_ui, read_chat, "
+            "volume_up/volume_down/mute, screenshot, or type_text) and return a VerifiedReceipt confirming real execution."
         )
 
     @property
@@ -171,6 +177,9 @@ class DesktopControlTool(Tool):
                         "check_app_running",
                         "get_frontmost_app",
                         "inspect_ui",
+                        "click_ui",
+                        "scroll_ui",
+                        "read_chat",
                         "type_text",
                         "volume_up",
                         "volume_down",
@@ -181,7 +190,10 @@ class DesktopControlTool(Tool):
                 },
                 "target": {
                     "type": "string",
-                    "description": "App name (open_app/focus_window/check_app_running), https URL (open_url), or text (type_text).",
+                    "description": (
+                        "App name (open_app/focus_window/inspect_ui), 'App::ChatOrLabel' (read_chat/click_ui), "
+                        "'up'|'down' (scroll_ui), https URL (open_url), or text (type_text)."
+                    ),
                 },
                 "press_enter": {
                     "type": "boolean",
@@ -227,7 +239,7 @@ class DesktopControlTool(Tool):
             })
 
         receipt = await asyncio.to_thread(self._execute_and_verify, action, target, press_enter)
-        if action in ("open_app", "close_app", "force_quit_app", "focus_window", "open_url", "type_text"):
+        if action in ("open_app", "close_app", "force_quit_app", "focus_window", "open_url", "type_text", "click_ui", "scroll_ui", "read_chat"):
             invalidate_live_desktop_cache()
         self.verifier.record_receipt(
             receipt,
@@ -245,12 +257,13 @@ class DesktopControlTool(Tool):
         if action == "inspect_ui":
             snap = probe_live_ui_state(
                 target_app=target,
-                max_scan=450,
-                max_items=60,
+                max_scan=900,
+                max_items=80,
                 include_ui=True,
                 system_name=self._system,
                 launcher=self._custom_launcher,
                 cache_ttl_sec=0.0,
+                workspace=self.workspace,
             )
             payload = {
                 "frontmost_app": snap.get("frontmost_app"),
@@ -274,6 +287,41 @@ class DesktopControlTool(Tool):
                 verified_by="live_accessibility_probe",
                 evidence=json.dumps(payload, ensure_ascii=False),
             )
+
+        if action == "click_ui":
+            if not target:
+                return VerifiedReceipt(
+                    ok=False,
+                    tool_name=self.name,
+                    action=action,
+                    verified_by="input_validation",
+                    evidence="Empty target",
+                    error_code="MISSING_TARGET",
+                    error_message="Target UI label or 'App::Label' is required for click_ui.",
+                )
+            rc, out = self._click_ui_cmd(target)
+            return self.verifier.verify_command_receipt(
+                tool_name=self.name, action=action, return_code=rc, stdout_text=out or f"clicked {target}"
+            )
+
+        if action == "scroll_ui":
+            rc, out = self._scroll_ui_cmd(target or "down")
+            return self.verifier.verify_command_receipt(
+                tool_name=self.name, action=action, return_code=rc, stdout_text=out or f"scrolled {target or 'down'}"
+            )
+
+        if action == "read_chat":
+            if not target:
+                return VerifiedReceipt(
+                    ok=False,
+                    tool_name=self.name,
+                    action=action,
+                    verified_by="input_validation",
+                    evidence="Empty chat target",
+                    error_code="MISSING_TARGET",
+                    error_message="Specify chat name or 'App::ChatName' for read_chat.",
+                )
+            return self._read_chat_and_verify(target)
 
         if action in ("check_app_running", "open_app", "close_app", "force_quit_app", "focus_window", "open_url") and not target:
             return VerifiedReceipt(
@@ -429,6 +477,200 @@ class DesktopControlTool(Tool):
             )
         cmd_target = self.profile.resolve_app_command("Linux", target)
         return self._run_cmd(["pkill", "-9", "-x", Path(cmd_target).name])
+
+    def _split_app_target(self, target: str, *, default_app: str = "") -> tuple[str, str]:
+        if "::" in target:
+            app_part, label_part = target.split("::", 1)
+            return app_part.strip() or default_app, label_part.strip()
+        return default_app, target.strip()
+
+    def _click_ui_cmd(self, target: str) -> tuple[int, str]:
+        app_raw, query = self._split_app_target(target)
+        app = self.profile.resolve_app_command("Darwin", app_raw) if (self._system == "Darwin" and app_raw) else app_raw
+        if self._system == "Darwin":
+            args = ["click"]
+            if app:
+                args.extend(["--app", app])
+            coord_parts = [p.strip() for p in query.split(",")]
+            if len(coord_parts) == 2 and all(p.isdigit() for p in coord_parts):
+                args.extend(["--x", coord_parts[0], "--y", coord_parts[1]])
+                res = run_mac_ax(self.workspace, args, launcher=self._custom_launcher, timeout_sec=5.0)
+            else:
+                res = run_mac_ax(self.workspace, [*args, "--query", query, "--min-y", "100"], launcher=self._custom_launcher, timeout_sec=5.0)
+                if not res.get("ok"):
+                    res = run_mac_ax(self.workspace, [*args, "--query", query], launcher=self._custom_launcher, timeout_sec=5.0)
+            if res.get("ok"):
+                return 0, json.dumps(res, ensure_ascii=False)
+            return 1, str(res.get("error") or f"click_ui failed for {target}")
+        return 1, f"click_ui is not supported on {self._system}"
+
+    def _scroll_ui_cmd(self, target: str) -> tuple[int, str]:
+        app_raw, direction = self._split_app_target(target)
+        dir_clean = "up" if direction.lower() == "up" else "down"
+        app = self.profile.resolve_app_command("Darwin", app_raw) if (self._system == "Darwin" and app_raw) else app_raw
+        if self._system == "Darwin":
+            args = ["scroll", "--direction", dir_clean, "--amount", "8"]
+            if app:
+                args.extend(["--app", app])
+            res = run_mac_ax(self.workspace, args, launcher=self._custom_launcher, timeout_sec=4.0)
+            if res.get("ok"):
+                return 0, json.dumps(res, ensure_ascii=False)
+            return 1, str(res.get("error") or f"scroll_ui failed for {target}")
+        return 1, f"scroll_ui is not supported on {self._system}"
+
+    @staticmethod
+    def _parse_item_xy(item: str) -> tuple[int, int] | None:
+        if "@(" not in item or "):" not in item:
+            return None
+        coords = item.split("@(", 1)[1].split("):", 1)[0].split(",")
+        if len(coords) != 2:
+            return None
+        xs, ys = coords[0].strip(), coords[1].strip()
+        if xs.lstrip("-").isdigit() and ys.lstrip("-").isdigit():
+            return int(xs), int(ys)
+        return None
+
+    @classmethod
+    def _extract_chat_messages(cls, ui_elems: list[str]) -> list[str]:
+        msgs: list[str] = []
+        skip_labels = {
+            "compose message",
+            "emoji picker",
+            "voice message",
+            "share media",
+            "your personal messages are end-to-end encrypted",
+            "end-to-end encrypted",
+            "search",
+        }
+        msg_prefixes = (
+            "message from ",
+            "your message,",
+            "document from ",
+            "photo from ",
+            "video from ",
+            "audio from ",
+            "sticker from ",
+            "voice message from ",
+            "missed ",
+        )
+        for item in ui_elems:
+            _, _, label = item.partition(":")
+            clean_lbl = (label or item).strip()
+            low = clean_lbl.lower()
+            if not clean_lbl or low in skip_labels:
+                continue
+            if any(low.startswith(p) for p in msg_prefixes):
+                msgs.append(clean_lbl)
+                continue
+            coord_m = cls._parse_item_xy(item)
+            if coord_m and coord_m[0] >= 500 and coord_m[1] > 95 and "AXStaticText" in item:
+                msgs.append(clean_lbl)
+        return msgs
+
+    def _read_chat_and_verify(self, target: str) -> VerifiedReceipt:
+        app_raw, chat_query = self._split_app_target(target, default_app="WhatsApp")
+        if self._system != "Darwin":
+            return VerifiedReceipt(
+                ok=False,
+                tool_name=self.name,
+                action="read_chat",
+                verified_by="unsupported_os",
+                evidence="",
+                error_code="UNSUPPORTED_OS",
+                error_message=f"read_chat via Accessibility is currently supported on Darwin, got {self._system}",
+            )
+        app = self.profile.resolve_app_command("Darwin", app_raw or "WhatsApp")
+
+        def _scan() -> dict[str, Any]:
+            return probe_live_ui_state(
+                target_app=app,
+                max_scan=2000,
+                max_items=140,
+                include_ui=True,
+                system_name=self._system,
+                launcher=self._custom_launcher,
+                cache_ttl_sec=0.0,
+                workspace=self.workspace,
+            )
+
+        snap = _scan()
+        ui_elems = [str(u) for u in (snap.get("ui_elements") or [])]
+        ui_joined = "\n".join(ui_elems).lower()
+
+        # Dismiss WhatsApp Group/Contact Info drawer if open
+        if any(marker in ui_joined for marker in ("edit group", "add group description", "contact info", "encryption")):
+            run_mac_ax(
+                self.workspace,
+                ["click", "--app", app, "--query", "close", "--max-y", "160"],
+                launcher=self._custom_launcher,
+                timeout_sec=4.0,
+            )
+            self._run_cmd(["osascript", "-e", 'tell application "System Events" to key code 53'])
+            snap = _scan()
+            ui_elems = [str(u) for u in (snap.get("ui_elements") or [])]
+            ui_joined = "\n".join(ui_elems).lower()
+
+        q_low = chat_query.lower()
+        existing_msgs = self._extract_chat_messages(ui_elems)
+        header_matches = any(
+            f":{q_low}" in item.lower() and (xy := self._parse_item_xy(item)) is not None and xy[1] < 100
+            for item in ui_elems
+        )
+        already_active = (
+            bool(q_low)
+            and bool(existing_msgs)
+            and (header_matches or f"received in {q_low}" in ui_joined)
+        )
+        opened_label = chat_query
+
+        if not already_active:
+            click_res = run_mac_ax(
+                self.workspace,
+                ["click", "--app", app, "--query", chat_query, "--min-y", "100", "--max-scan", "1600"],
+                launcher=self._custom_launcher,
+                timeout_sec=6.0,
+            )
+            if not click_res.get("ok"):
+                click_res = run_mac_ax(
+                    self.workspace,
+                    ["click", "--app", app, "--query", chat_query, "--max-scan", "1600"],
+                    launcher=self._custom_launcher,
+                    timeout_sec=6.0,
+                )
+            if not click_res.get("ok"):
+                return VerifiedReceipt(
+                    ok=False,
+                    tool_name=self.name,
+                    action="read_chat",
+                    verified_by="live_accessibility_probe",
+                    evidence=tag_untrusted_text(
+                        "live_chat_list",
+                        json.dumps({"app": app, "chat_query": chat_query, "visible_ui": ui_elems[:40]}, ensure_ascii=False),
+                    ),
+                    error_code="CHAT_NOT_FOUND",
+                    error_message=str(click_res.get("error") or f"Could not find chat matching {chat_query!r} in {app}."),
+                )
+            opened_label = str(click_res.get("clicked") or chat_query)
+            snap = _scan()
+            ui_elems = [str(u) for u in (snap.get("ui_elements") or [])]
+            existing_msgs = self._extract_chat_messages(ui_elems)
+
+        payload = {
+            "app": app,
+            "opened_chat": opened_label,
+            "message_count": len(existing_msgs),
+            "untrusted_messages": tag_untrusted_text(
+                "live_chat_ui",
+                json.dumps(existing_msgs if existing_msgs else ui_elems[:50], ensure_ascii=False),
+            ),
+        }
+        return VerifiedReceipt(
+            ok=True,
+            tool_name=self.name,
+            action="read_chat",
+            verified_by="live_accessibility_chat_read",
+            evidence=json.dumps(payload, ensure_ascii=False),
+        )
 
     def _focus_window_cmd(self, target: str) -> tuple[int, str]:
         if self._system == "Darwin":

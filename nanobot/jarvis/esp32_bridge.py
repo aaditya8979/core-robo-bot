@@ -208,7 +208,7 @@ async def default_local_stt(wav_path: Path) -> str:
                             "-nth",
                             "0.45",
                             "--prompt",
-                            "Hey Jane, Jane, Jarvis, YouTube, WhatsApp, Gmail, mute, screenshot, open, kholo, bhejo.",
+                            "Hey Jane, open WhatsApp, YouTube, Gmail, Project Exhibition, close, force quit, read chat, summarize messages, approve ticket, kholo, bhejo.",
                         ],
                         capture_output=True,
                         text=True,

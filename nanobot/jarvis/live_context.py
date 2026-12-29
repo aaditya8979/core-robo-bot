@@ -18,6 +18,7 @@ ExecLauncher = Callable[[list[str]], tuple[int, str]]
 
 _CACHE_LOCK = threading.Lock()
 _UI_CACHE: dict[tuple[str, bool, int, int], tuple[float, dict[str, Any]]] = {}
+_AX_LOCK = threading.Lock()
 
 _BROWSER_URL_SCRIPTS: dict[str, str] = {
     "Safari": 'tell application "Safari" to if (count of documents) > 0 then return URL of current tab of front window',
@@ -30,6 +31,62 @@ def invalidate_live_desktop_cache() -> None:
     """Drop cached live desktop probes after any mutating desktop action."""
     with _CACHE_LOCK:
         _UI_CACHE.clear()
+
+
+def ensure_mac_ax_helper(workspace: Path | None = None) -> Path | None:
+    """Compile and return the cached Swift macOS Accessibility CLI if swiftc is available."""
+    if platform.system() != "Darwin":
+        return None
+    swift_src = Path(__file__).resolve().with_name("mac_ax.swift")
+    if not swift_src.is_file():
+        return None
+    ws = Path(workspace) if workspace is not None else Path("./workspace")
+    bin_path = ws / "bin" / "mac_ax_helper"
+    with _AX_LOCK:
+        if bin_path.is_file() and bin_path.stat().st_mtime >= swift_src.stat().st_mtime:
+            return bin_path
+        import shutil
+
+        swiftc = shutil.which("swiftc")
+        if not swiftc:
+            return None
+        bin_path.parent.mkdir(parents=True, exist_ok=True)
+        proc = subprocess.run(
+            [swiftc, "-O", str(swift_src), "-o", str(bin_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        if proc.returncode == 0 and bin_path.is_file():
+            return bin_path
+    return None
+
+
+def run_mac_ax(
+    workspace: Path | None,
+    args: list[str],
+    *,
+    launcher: ExecLauncher | None = None,
+    timeout_sec: float = 4.0,
+) -> dict[str, Any]:
+    """Run mac_ax_helper subcommand and return parsed JSON result."""
+    helper = ensure_mac_ax_helper(workspace) if launcher is None else Path("mac_ax_helper")
+    if helper is None:
+        return {"ok": False, "error": "mac_ax_helper unavailable"}
+    cmd = [str(helper), *args]
+    if launcher is not None:
+        rc, out = launcher(cmd)
+    else:
+        rc, out = _default_launcher(cmd, timeout_sec=timeout_sec)
+    if out:
+        try:
+            data = json.loads(out)
+            if isinstance(data, dict):
+                return data
+        except json.JSONDecodeError:
+            pass
+    return {"ok": rc == 0, "error": out or f"exit {rc}"}
 
 
 def _default_launcher(cmd: list[str], timeout_sec: float = 1.6) -> tuple[int, str]:
@@ -131,6 +188,7 @@ def probe_live_ui_state(
     system_name: str | None = None,
     launcher: ExecLauncher | None = None,
     cache_ttl_sec: float = 1.5,
+    workspace: Path | None = None,
 ) -> dict[str, Any]:
     """Capture frontmost app, window title, open GUI apps, active browser URL, and Accessibility items."""
     sys_name = system_name or platform.system()
@@ -156,29 +214,57 @@ def probe_live_ui_state(
     }
 
     if sys_name == "Darwin":
-        script = _darwin_probe_script(
-            target_app=clean_target,
-            include_ui=include_ui,
-            max_scan=max_scan,
-            max_items=max_items,
-        )
-        rc, out = run(["osascript", "-e", script])
-        if rc == 0 and out and "||" in out:
-            parts = out.split("||", 3)
-            result["frontmost_app"] = parts[0].strip()
-            result["frontmost_window"] = parts[1].strip() if len(parts) > 1 else ""
-            raw_apps = parts[2].strip() if len(parts) > 2 else ""
-            raw_ui = parts[3].strip() if len(parts) > 3 else ""
-            result["running_apps"] = [a.strip() for a in raw_apps.split(",") if a.strip()][:20]
-            result["ui_elements"] = [u.strip() for u in raw_ui.split(" | ") if u.strip()][:max_items]
-        else:
-            rc2, app_out = run([
-                "osascript",
-                "-e",
-                'tell application "System Events" to get name of first application process whose frontmost is true',
-            ])
-            if rc2 == 0 and app_out.strip():
-                result["frontmost_app"] = app_out.strip()
+        ax_used = False
+        if launcher is None:
+            ax_args = ["inspect", "--max-scan", str(max_scan), "--max-items", str(max_items)]
+            if clean_target:
+                ax_args.extend(["--app", clean_target])
+            ax_res = run_mac_ax(workspace, ax_args, timeout_sec=3.0)
+            if ax_res.get("ok"):
+                ax_used = True
+                result["frontmost_app"] = str(ax_res.get("target_app") or ax_res.get("frontmost_app") or "")
+                result["frontmost_window"] = str(ax_res.get("frontmost_window") or "")
+                result["running_apps"] = [str(a) for a in (ax_res.get("running_apps") or []) if str(a).strip()][:20]
+                elems = ax_res.get("elements") or []
+                if include_ui and isinstance(elems, list):
+                    formatted: list[str] = []
+                    for el in elems[:max_items]:
+                        if not isinstance(el, dict):
+                            continue
+                        role = str(el.get("role") or "")
+                        lbl = str(el.get("label") or "")
+                        if not lbl:
+                            continue
+                        if "x" in el and "y" in el:
+                            formatted.append(f"{role}@({el['x']},{el['y']}):{lbl}")
+                        else:
+                            formatted.append(f"{role}:{lbl}")
+                    result["ui_elements"] = formatted
+
+        if not ax_used:
+            script = _darwin_probe_script(
+                target_app=clean_target,
+                include_ui=include_ui,
+                max_scan=max_scan,
+                max_items=max_items,
+            )
+            rc, out = run(["osascript", "-e", script])
+            if rc == 0 and out and "||" in out:
+                parts = out.split("||", 3)
+                result["frontmost_app"] = parts[0].strip()
+                result["frontmost_window"] = parts[1].strip() if len(parts) > 1 else ""
+                raw_apps = parts[2].strip() if len(parts) > 2 else ""
+                raw_ui = parts[3].strip() if len(parts) > 3 else ""
+                result["running_apps"] = [a.strip() for a in raw_apps.split(",") if a.strip()][:20]
+                result["ui_elements"] = [u.strip() for u in raw_ui.split(" | ") if u.strip()][:max_items]
+            else:
+                rc2, app_out = run([
+                    "osascript",
+                    "-e",
+                    'tell application "System Events" to get name of first application process whose frontmost is true',
+                ])
+                if rc2 == 0 and app_out.strip():
+                    result["frontmost_app"] = app_out.strip()
 
         front = str(result.get("frontmost_app") or "")
         url_script = _BROWSER_URL_SCRIPTS.get(front)
@@ -256,6 +342,7 @@ def collect_live_desktop_state(
         system_name=system_name,
         launcher=launcher,
         cache_ttl_sec=1.5 if use_cache else 0.0,
+        workspace=workspace,
     )
     db_path = Path(workspace) / "jarvis_state.db"
     recent_receipts: list[dict[str, Any]] = []
@@ -331,9 +418,11 @@ def format_live_desktop_context(state: dict[str, Any]) -> RuntimeContextBlock:
         lines.append(f"- Known Entities/Contacts: {ent_str}")
 
     lines.append(
-        "- Tools for live state/control: use desktop_control(action='inspect_ui', target=...) for deeper UI labels/coordinates, "
-        "desktop_control(action='screenshot') for visual capture, desktop_control(action='force_quit_app', target=...) to force-quit "
-        "allowlisted frozen apps, or email_check for IMAP search."
+        "- Tools for live state/control: use desktop_control(action='read_chat', target='WhatsApp::<ChatName>') to open & read "
+        "chats cleanly (NEVER use type_text with press_enter=True just to open a visible chat!), desktop_control(action='click_ui', "
+        "target='<App>::<Label>') to click UI buttons/chats, desktop_control(action='inspect_ui', target=...) for deeper UI elements, "
+        "desktop_control(action='scroll_ui', target='down') to scroll, desktop_control(action='force_quit_app', target=...) to force-quit "
+        "allowlisted frozen apps, or email_check for IMAP inbox search. Never guess unlisted app names when voice input sounds garbled; ask to clarify."
     )
 
     untrusted_parts: list[str] = []

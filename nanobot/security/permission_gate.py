@@ -90,7 +90,16 @@ ALLOWED_SYSTEM_ACTIONS: frozenset[str] = frozenset({
     "check_app_running",
     "get_frontmost_app",
     "inspect_ui",
+    "click_ui",
+    "scroll_ui",
+    "read_chat",
 })
+
+_RISKY_CLICK_RE = re.compile(
+    r"(?:\b(?:send|approve|confirm|delete|erase|remove|pay|transfer|purchase|submit|allow|grant|uninstall)\b|"
+    r"^\s*\d+\s*,\s*\d+\s*$)",
+    re.IGNORECASE,
+)
 
 BLOCKED_SHELL_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\brm\s+-rf\b", re.IGNORECASE),
@@ -220,6 +229,32 @@ class PermissionGate:
                 return RiskTier.TIER_3_HARD_DENY, f"Unsupported desktop_control action: {action!r}"
             if action in ("check_app_running", "get_frontmost_app", "screenshot", "inspect_ui"):
                 return RiskTier.TIER_0_READ, None
+            if action == "read_chat":
+                raw_target = str(params.get("target") or "").strip()
+                app_part = raw_target.split("::", 1)[0].strip() if "::" in raw_target else "whatsapp"
+                app = self._normalize_app_target(app_part)
+                allowed = ALLOWED_APPS | {
+                    self._normalize_app_target(str(a)) for a in (extra_allowed_apps or ()) if str(a).strip()
+                }
+                if app and app not in allowed:
+                    return RiskTier.TIER_3_HARD_DENY, f"App {app!r} is not in ALLOWED_APPS."
+                return RiskTier.TIER_0_READ, None
+            if action == "click_ui":
+                raw_target = str(params.get("target") or "").strip()
+                app_part, _, label_part = raw_target.partition("::")
+                if "::" in raw_target and app_part.strip():
+                    app = self._normalize_app_target(app_part)
+                    allowed = ALLOWED_APPS | {
+                        self._normalize_app_target(str(a)) for a in (extra_allowed_apps or ()) if str(a).strip()
+                    }
+                    if app not in allowed:
+                        return RiskTier.TIER_3_HARD_DENY, f"App {app!r} is not in ALLOWED_APPS."
+                    elem_label = label_part.strip()
+                else:
+                    elem_label = raw_target
+                if _RISKY_CLICK_RE.search(elem_label):
+                    return RiskTier.TIER_2_EXTERNAL_CONFIRM, None
+                return RiskTier.TIER_1_LOCAL_REVERSIBLE, None
             if action in ("open_app", "focus_window", "close_app", "force_quit_app"):
                 app = self._normalize_app_target(str(params.get("target") or ""))
                 allowed = ALLOWED_APPS | {

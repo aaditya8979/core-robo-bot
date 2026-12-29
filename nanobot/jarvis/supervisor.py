@@ -60,11 +60,14 @@ _READ_TOOL_ACTIONS: frozenset[tuple[str, str]] = frozenset({
     ("desktop_control", "check_app_running"),
     ("desktop_control", "get_frontmost_app"),
     ("desktop_control", "screenshot"),
+    ("desktop_control", "inspect_ui"),
+    ("desktop_control", "read_chat"),
 })
 
 _APPROVE_ACTION_RE = re.compile(
-    r"(?:^|\b)(?:approve|confirm\s+(?:ticket\s+)?[a-f0-9]{6}|yes\s*,?\s*(?:approve|confirm|send|proceed|do\s+it)|"
-    r"haan\b|kar\s*do|ok\s+send|proceed)\b",
+    r"(?:^|\b)(?:approv(?:e|ed|ing)|confirm(?:ed|ing)?(?:\s+(?:ticket\s+)?[a-f0-9]{6})?|"
+    r"yes\s*,?\s*(?:approve|confirm|send|proceed|open|do\s+it)|"
+    r"haan\b|kar\s*do|ok\s+(?:send|open|proceed)|go\s+ahead|proceed)\b",
     re.IGNORECASE,
 )
 _EXPLICIT_REJECT_WORD_RE = re.compile(
@@ -987,6 +990,13 @@ class CognitiveSupervisor:
         if action == "inspect_ui":
             ev = str((parsed or {}).get("evidence") or "").strip()
             return f"Inspected UI: {ev[:180]}" if ev else "Inspected active UI."
+        if action == "click_ui":
+            return f"Clicked UI element {target}."
+        if action == "scroll_ui":
+            return f"Scrolled {target or 'down'}."
+        if action == "read_chat":
+            ev = str((parsed or {}).get("evidence") or "").strip()
+            return f"Read chat {target}: {ev[:180]}" if ev else f"Opened and read chat {target}."
         if action == "focus_window":
             return f"Focused {target}."
         if action == "open_url":

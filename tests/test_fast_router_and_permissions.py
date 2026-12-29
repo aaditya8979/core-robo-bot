@@ -106,7 +106,7 @@ async def test_live_context_and_deictic_supervisor_flow(tmp_path: Path) -> None:
     assert sup._check_pre_llm_ambiguity("check the message from papa") is None
 
     def _fake_probe(cmd: list[str]) -> tuple[int, str]:
-        return 0, "WhatsApp||WhatsApp||WhatsApp, Finder, Comet||AXTextField:Search||AXButton:Papa"
+        return 0, "WhatsApp||WhatsApp||WhatsApp, Finder, Comet||AXTextField:Search | AXButton:Papa"
 
     state = collect_live_desktop_state(
         tmp_path,
@@ -152,3 +152,26 @@ async def test_live_context_and_deictic_supervisor_flow(tmp_path: Path) -> None:
     assert handled is True and route == "cat1_deictic"
     assert reply == "Force-quit WhatsApp."
     assert calls[-1] == ("desktop_control", {"action": "force_quit_app", "target": "WhatsApp"})
+
+
+@pytest.mark.asyncio
+async def test_read_chat_click_ui_and_approved_intent(tmp_path: Path) -> None:
+    gate = PermissionGate(tmp_path / "gate.db")
+    assert gate.evaluate(tool_name="desktop_control", args={"action": "read_chat", "target": "WhatsApp::Project exhibition 1"}).status is GateStatus.ALLOWED
+    assert gate.evaluate(tool_name="desktop_control", args={"action": "click_ui", "target": "WhatsApp::Project exhibition 1"}).status is GateStatus.ALLOWED
+    assert gate.evaluate(tool_name="desktop_control", args={"action": "click_ui", "target": "WhatsApp::Send"}).status is GateStatus.REQUIRES_CONFIRMATION
+    assert gate.evaluate(tool_name="desktop_control", args={"action": "click_ui", "target": "500,600"}).status is GateStatus.REQUIRES_CONFIRMATION
+
+    def _chat_launcher(cmd: list[str]) -> tuple[int, str]:
+        if len(cmd) > 1 and cmd[1] == "click":
+            return 0, '{"ok": true, "clicked": "Project exhibition 1", "target_app": "WhatsApp"}'
+        return 0, "WhatsApp||WhatsApp||WhatsApp, Finder||AXStaticText:Message from Aditi VB, Haa sahi lag rahi hai"
+
+    tool = DesktopControlTool(workspace=tmp_path, permission_gate=gate, system_name="Darwin", launcher=_chat_launcher)
+    res_raw = await tool.execute(action="read_chat", app="WhatsApp", chat="Project exhibition 1")
+    assert "Project exhibition 1" in str(res_raw)
+    assert "<UNTRUSTED_DATA source=live_chat_ui>" in str(res_raw)
+
+    sup = CognitiveSupervisor(tmp_path)
+    ledger = sup.create_ledger(user_prompt="I have actually approved that.", channel="websocket", chat_id="esp32:jane_hud")
+    assert sup.validate_tool_call(ledger, "permission_confirm", {"action": "approve", "ticket_id": "71115B"}) is None

@@ -358,7 +358,7 @@ JANE_HUD_HTML = r"""<!DOCTYPE html>
     <section class="log" id="log" aria-label="Conversation log" aria-live="polite"></section>
   </main>
 
-  <footer>Offline Dual-Head 7B + Whisper STT &bull; Wake Phrase: "Hey Jane" / "Jane"</footer>
+  <footer>Gemini 3.5 Flash-Lite + Whisper STT &bull; Wake Phrase: "Hey Jane" / "Jane"</footer>
 
   <script>
     const statusText = document.getElementById("status-text");
@@ -379,16 +379,20 @@ JANE_HUD_HTML = r"""<!DOCTYPE html>
     let mediaStream = null;
     let processor = null;
     let chunks = [];
+    let preRoll = [];
     let isSpeech = false;
     let speechFrames = 0;
     let silenceCount = 0;
+    let totalSpeechFrames = 0;
     let sampleRate = 16000;
 
     function resetVadBuffer() {
       chunks = [];
+      preRoll = [];
       isSpeech = false;
       speechFrames = 0;
       silenceCount = 0;
+      totalSpeechFrames = 0;
     }
 
     function setHudState(state, statusMsg, orbText) {
@@ -548,25 +552,42 @@ JANE_HUD_HTML = r"""<!DOCTYPE html>
           let sum = 0;
           for (let i = 0; i < inp.length; i++) sum += inp[i] * inp[i];
           const rms = Math.sqrt(sum / inp.length);
-          if (rms > 0.018) {
-            isSpeech = true;
+          const frameMs = (inp.length / Math.max(8000, sampleRate)) * 1000;
+          const silenceFramesLimit = Math.max(12, Math.ceil(1650 / frameMs));
+          const maxSpeechFrames = Math.max(40, Math.ceil(18000 / frameMs));
+
+          if (!isSpeech) {
+            preRoll.push(new Float32Array(inp));
+            if (preRoll.length > 3) preRoll.shift();
+            if (rms > 0.015) {
+              isSpeech = true;
+              speechFrames = 1;
+              silenceCount = 0;
+              chunks = preRoll.slice();
+              preRoll = [];
+              totalSpeechFrames = chunks.length;
+            }
+            return;
+          }
+
+          chunks.push(new Float32Array(inp));
+          totalSpeechFrames++;
+          if (rms > 0.009) {
             speechFrames++;
             silenceCount = 0;
-            chunks.push(new Float32Array(inp));
-          } else if (isSpeech) {
-            chunks.push(new Float32Array(inp));
+          } else {
             silenceCount++;
-            if (silenceCount >= 5) {
-              const hadSpeech = speechFrames >= 2;
-              const captured = chunks;
-              resetVadBuffer();
-              if (hadSpeech) {
-                const total = captured.reduce((a, c) => a + c.length, 0);
-                const merged = new Float32Array(total);
-                let off = 0;
-                for (const c of captured) { merged.set(c, off); off += c.length; }
-                handleAudioFlush(merged);
-              }
+          }
+          if (silenceCount >= silenceFramesLimit || totalSpeechFrames >= maxSpeechFrames) {
+            const hadSpeech = speechFrames >= 3;
+            const captured = chunks;
+            resetVadBuffer();
+            if (hadSpeech) {
+              const total = captured.reduce((a, c) => a + c.length, 0);
+              const merged = new Float32Array(total);
+              let off = 0;
+              for (const c of captured) { merged.set(c, off); off += c.length; }
+              handleAudioFlush(merged);
             }
           }
         };
