@@ -173,6 +173,8 @@ def _print_workspace_stats(workspace: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run JarvisCore utilities & ESP32 Voice Brain Bridge")
     parser.add_argument("--init-config", help="Write starter config JSON to target path and exit")
+    parser.add_argument("--init-local-config", help="Write local Ollama primary config JSON to target path and exit")
+    parser.add_argument("--local-model", default="qwen2.5:3b", help="Model name used with --init-local-config")
     parser.add_argument("--init-profile", help="Write configurable Windows/macOS desktop_profile.json and exit")
     parser.add_argument("--stats", action="store_true", help="Print SQLite receipt, gate, and worker stats and exit")
     parser.add_argument("--pending", action="store_true", help="Print active pending Tier-2 tickets and exit")
@@ -188,6 +190,22 @@ def main() -> None:
         path = write_jarvis_config(args.init_config, workspace=args.workspace)
         budget = context_budget_report(build_jarvis_config_dict(workspace=args.workspace))
         print(f"Generated validated config at {path} (budget={json.dumps(budget)})")
+        return
+    if args.init_local_config:
+        path = write_jarvis_config(
+            args.init_local_config,
+            workspace=args.workspace,
+            local_primary=True,
+            local_fallback_model=args.local_model,
+        )
+        budget = context_budget_report(
+            build_jarvis_config_dict(
+                workspace=args.workspace,
+                local_primary=True,
+                local_fallback_model=args.local_model,
+            )
+        )
+        print(f"Generated local live Ollama config at {path} (budget={json.dumps(budget)})")
         return
     if args.init_profile:
         path = write_default_desktop_profile(args.init_profile)

@@ -98,6 +98,8 @@ nanobot/skills/nanobot-document/references/
 
 # Local JarvisCore runtime state and credentials
 *.db
+workspace/
+config.jarvis.local.json
 *.sqlite
 *.sqlite3
 workspace/

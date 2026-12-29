@@ -21,6 +21,7 @@ def build_jarvis_config_dict(
     cloud_model: str = "Qwen/Qwen2.5-7B-Instruct",
     local_ollama_api_base: str = "http://127.0.0.1:11434/v1",
     local_fallback_model: str = "qwen3:4b",
+    local_primary: bool = False,
     email_imap_host: str = "imap.gmail.com",
     email_smtp_host: str = "smtp.gmail.com",
     email_address: str = "",
@@ -30,15 +31,32 @@ def build_jarvis_config_dict(
         raise ValueError(f"Invalid cloud_vllm_api_base URL: {cloud_vllm_api_base!r}")
     if not validate_endpoint_url(local_ollama_api_base):
         raise ValueError(f"Invalid local_ollama_api_base URL: {local_ollama_api_base!r}")
+    primary_provider = "ollama" if local_primary else "vllm"
+    primary_model = local_fallback_model if local_primary else cloud_model
+    primary_ctx = 8192 if local_primary else 32768
+    primary_max = 1024 if local_primary else 2048
+    fallbacks = (
+        []
+        if local_primary
+        else [
+            {
+                "provider": "ollama",
+                "model": local_fallback_model,
+                "context_window_tokens": 8192,
+                "max_tokens": 1024,
+                "temperature": 0.1,
+            }
+        ]
+    )
     return {
         "agents": {
             "defaults": {
                 "workspace": workspace,
                 "bot_name": "JarvisCore",
-                "provider": "vllm",
-                "model": cloud_model,
-                "context_window_tokens": 32768,
-                "max_tokens": 2048,
+                "provider": primary_provider,
+                "model": primary_model,
+                "context_window_tokens": primary_ctx,
+                "max_tokens": primary_max,
                 "temperature": 0.1,
                 "max_tool_iterations": 12,
                 "max_tool_result_chars": 4000,
@@ -47,15 +65,7 @@ def build_jarvis_config_dict(
                 "top_k_max_tools": 8,
                 "compact_system_prompt": True,
                 "cognitive_supervisor": True,
-                "fallback_models": [
-                    {
-                        "provider": "ollama",
-                        "model": local_fallback_model,
-                        "context_window_tokens": 8192,
-                        "max_tokens": 1024,
-                        "temperature": 0.1,
-                    }
-                ],
+                "fallback_models": fallbacks,
             }
         },
         "providers": {

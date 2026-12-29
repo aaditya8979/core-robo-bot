@@ -32,6 +32,9 @@ def build_training_plan(
     stage: str,
     export_gguf: str | None,
     hf_repo: str | None,
+    max_seq_length: int = 2048,
+    batch_size: int = 2,
+    grad_accum: int = 8,
 ) -> dict[str, Any]:
     counts = validate_dataset_dir(data_dir)
     return {
@@ -44,7 +47,14 @@ def build_training_plan(
             "target_modules": ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
             "load_in_4bit": True,
         },
-        "sft": {"epochs": 3, "learning_rate": 2e-4, "max_seq_length": 4096, "assistant_only_loss": True},
+        "sft": {
+            "epochs": 3,
+            "learning_rate": 2e-4,
+            "max_seq_length": max_seq_length,
+            "batch_size": batch_size,
+            "grad_accum": grad_accum,
+            "assistant_only_loss": True,
+        },
         "dpo": {"epochs": 1, "learning_rate": 5e-6, "beta": 0.1},
         "output_dir": str(output_dir),
         "export_gguf": export_gguf,
@@ -65,6 +75,9 @@ def run_cloud_training(args: argparse.Namespace) -> None:
         stage=args.stage,
         export_gguf=args.export_gguf,
         hf_repo=args.hf_repo,
+        max_seq_length=args.max_seq_length,
+        batch_size=args.batch_size,
+        grad_accum=args.grad_accum,
     )
     out = Path(args.output_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -100,8 +113,8 @@ def run_cloud_training(args: argparse.Namespace) -> None:
                 output_dir=str(out / "sft_checkpoints"),
                 dataset_text_field="text",
                 num_train_epochs=plan["sft"]["epochs"],
-                per_device_train_batch_size=4,
-                gradient_accumulation_steps=4,
+                per_device_train_batch_size=plan["sft"]["batch_size"],
+                gradient_accumulation_steps=plan["sft"]["grad_accum"],
                 learning_rate=plan["sft"]["learning_rate"],
                 lr_scheduler_type="cosine",
                 logging_steps=10,
@@ -151,6 +164,9 @@ def main() -> None:
     parser.add_argument("--stage", choices=("sft", "dpo", "all"), default="all")
     parser.add_argument("--export-gguf", default=None, help="Optional GGUF quant method, e.g. q4_k_m")
     parser.add_argument("--hf-repo", default=None, help="Optional private HF destination repo (user/model)")
+    parser.add_argument("--max-seq-length", type=int, default=2048, help="Context length for QLoRA (2048 fits T4 16GB)")
+    parser.add_argument("--batch-size", type=int, default=2, help="Per-device SFT microbatch size")
+    parser.add_argument("--grad-accum", type=int, default=8, help="Gradient accumulation steps")
     parser.add_argument("--dry-run", action="store_true", help="Validate datasets and print GPU training plan without GPU")
     args = parser.parse_args()
 
@@ -161,6 +177,9 @@ def main() -> None:
         stage=args.stage,
         export_gguf=args.export_gguf,
         hf_repo=args.hf_repo,
+        max_seq_length=args.max_seq_length,
+        batch_size=args.batch_size,
+        grad_accum=args.grad_accum,
     )
     if args.dry_run:
         print(json.dumps(plan, indent=2))
