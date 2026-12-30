@@ -103,7 +103,11 @@ async def test_openclaw_client_chat_health_and_retry(tmp_path: Path) -> None:
             )
         return httpx.Response(404)
 
-    client = OpenClawGatewayClient(settings, transport=httpx.MockTransport(_handler))
+    client = OpenClawGatewayClient(
+        settings,
+        transport=httpx.MockTransport(_handler),
+        enable_fast_actions=False,
+    )
     try:
         health = await client.health()
         assert health["ok"] is True
@@ -111,7 +115,7 @@ async def test_openclaw_client_chat_health_and_retry(tmp_path: Path) -> None:
 
         with patch(
             "nanobot.jarvis.openclaw_backend.build_structured_voice_packet",
-            return_value="[SCREEN_STATE]\nfrontmost_app: Comet\n[USER_COMMAND]\nList running apps",
+            return_value="[SCREEN] app=Comet\n[USER] List running apps",
         ):
             reply = await client.chat("List running apps", session_user="jane:esp32:hud1")
         assert reply["ok"] is True
@@ -119,9 +123,9 @@ async def test_openclaw_client_chat_health_and_retry(tmp_path: Path) -> None:
         assert attempts["post"] == 2
         assert seen_headers.get("authorization") == "Bearer gw_tok_123"
         assert seen_headers.get("x-openclaw-message-channel") == "webchat"
-        assert seen_payload["user"] == "jane:esp32:hud1"
+        assert str(seen_payload["user"]).startswith("jane:esp32:hud1")
         assert seen_payload["model"] == "openclaw/default"
-        assert "[SCREEN_STATE]" in seen_payload["messages"][0]["content"]
+        assert "[SCREEN]" in seen_payload["messages"][0]["content"]
     finally:
         await client.aclose()
 
@@ -144,7 +148,12 @@ async def test_run_openclaw_voice_loop_publishes_outbound_tts(tmp_path: Path) ->
             },
         )
 
-    client = OpenClawGatewayClient(settings, transport=httpx.MockTransport(_handler), inject_screen_context=False)
+    client = OpenClawGatewayClient(
+        settings,
+        transport=httpx.MockTransport(_handler),
+        inject_screen_context=False,
+        enable_fast_actions=False,
+    )
     bus = MessageBus()
     loop_task = asyncio.create_task(run_openclaw_voice_loop(bus, client=client))
     try:

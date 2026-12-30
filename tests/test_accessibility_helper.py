@@ -118,9 +118,9 @@ def test_build_structured_voice_packet_is_compact_and_structured() -> None:
     ):
         packet = build_structured_voice_packet("open Sinky from my comment history")
 
-    assert "[SCREEN_STATE]" in packet
-    assert "[OPENCLAW_EXEC_POLICY]" in packet
-    assert "[USER_COMMAND]" in packet
+    assert "[SCREEN]" in packet
+    assert "[CMD_HELPER]" in packet
+    assert "[USER]" in packet
     assert "https://syncy-tau.vercel.app/" in packet
-    assert len(packet) < 2500
+    assert len(packet) < 1200
     assert json.loads(json.dumps({"packet_ok": True}))["packet_ok"] is True

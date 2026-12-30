@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import re
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,11 @@ from loguru import logger
 from nanobot.bus.events import OutboundMessage
 from nanobot.bus.queue import MessageBus
 from nanobot.jarvis.accessibility_helper import build_structured_voice_packet
+from nanobot.jarvis.fast_voice_actions import (
+    VoiceSessionMemory,
+    _extract_urls,
+    try_fast_voice_action,
+)
 
 DEFAULT_OPENCLAW_CONFIG_PATH = Path.home() / ".openclaw" / "openclaw.json"
 
@@ -134,11 +140,15 @@ class OpenClawGatewayClient:
         timeout_seconds: float = 110.0,
         transport: httpx.AsyncBaseTransport | None = None,
         inject_screen_context: bool = True,
+        enable_fast_actions: bool = True,
     ) -> None:
         self.settings = settings or load_openclaw_gateway_settings()
         self.timeout_seconds = timeout_seconds
         self._transport = transport
         self.inject_screen_context = inject_screen_context
+        self.enable_fast_actions = enable_fast_actions
+        self._session_epoch = hex(int(time.time()))[2:]
+        self._memories: dict[str, VoiceSessionMemory] = {}
         self._client: httpx.AsyncClient | None = None
 
     def _get_client(self) -> httpx.AsyncClient:
@@ -196,27 +206,45 @@ class OpenClawGatewayClient:
         session_user: str = "jane:default",
         inject_screen_context: bool | None = None,
     ) -> dict[str, Any]:
-        """Send a user utterance to OpenClaw's autonomous agent and return structured reply."""
+        """Execute deterministic actions locally (<1.5s, 0 tokens) or query OpenClaw with tiny structured context."""
         text_prompt = (prompt or "").strip()
         if not text_prompt:
             return {"ok": False, "reply": "", "spoken": "", "error": "empty prompt"}
+
+        memory = self._memories.setdefault(session_user, VoiceSessionMemory())
+        if self.enable_fast_actions:
+            try:
+                fast_res = await asyncio.to_thread(try_fast_voice_action, text_prompt, memory)
+                if fast_res is not None:
+                    return fast_res
+            except Exception as exc:
+                logger.warning("Fast voice action failed cleanly: {}", exc)
 
         should_inject = self.inject_screen_context if inject_screen_context is None else inject_screen_context
         wire_prompt = text_prompt
         if should_inject:
             try:
                 wire_prompt = await asyncio.wait_for(
-                    asyncio.to_thread(build_structured_voice_packet, text_prompt),
+                    asyncio.to_thread(
+                        build_structured_voice_packet,
+                        text_prompt,
+                        recent_turns=memory.recent_turns,
+                        last_urls=memory.last_urls,
+                    ),
                     timeout=3.5,
                 )
             except Exception as exc:
                 logger.debug("Structured screen context skipped: {}", exc)
 
+        # Keep OpenClaw session windows small (4 turns per bucket) so TPM/latency stays low.
+        bucket = memory.turn_count // 4
+        scoped_user = f"{session_user}:{self._session_epoch}:b{bucket}"
+
         client = self._get_client()
         url = f"{self.settings.gateway_url}/v1/chat/completions"
         body = {
             "model": self.settings.model,
-            "user": session_user,
+            "user": scoped_user,
             "messages": [{"role": "user", "content": wire_prompt}],
         }
 
@@ -239,7 +267,10 @@ class OpenClawGatewayClient:
                     detail = str(err_inner.get("message") or "")
             except Exception:
                 detail = resp.text[:200]
-            msg = detail or f"OpenClaw Gateway returned HTTP {resp.status_code}"
+            if resp.status_code == 429 or "RESOURCE_EXHAUSTED" in detail or "rate" in detail.lower():
+                msg = "Gemini API rate limit reached briefly; please try again in a few seconds."
+            else:
+                msg = detail or f"OpenClaw Gateway returned HTTP {resp.status_code}."
             return {"ok": False, "reply": msg, "spoken": msg, "error": msg, "status_code": resp.status_code}
 
         data = resp.json()
@@ -250,7 +281,12 @@ class OpenClawGatewayClient:
             if isinstance(message, dict):
                 raw_reply = str(message.get("content") or "").strip()
 
-        spoken = format_reply_for_voice(raw_reply) or "Done."
+        if not raw_reply:
+            err_msg = "OpenClaw did not return a valid response; check the page or try rephrasing."
+            return {"ok": False, "reply": err_msg, "spoken": err_msg, "error": "empty_assistant_reply"}
+
+        spoken = format_reply_for_voice(raw_reply) or raw_reply
+        memory.record(text_prompt, spoken, urls=_extract_urls(raw_reply))
         return {
             "ok": True,
             "reply": raw_reply or spoken,
