@@ -191,6 +191,11 @@ async def default_local_stt(wav_path: Path) -> str:
                 model_path = str(candidate.resolve())
                 break
     if whisper_cli and model_path and Path(model_path).is_file():
+        whisper_prompt = os.getenv(
+            "JARVIS_WHISPER_PROMPT",
+            "Hey Jane, Syncy, Comet history, YouTube history, browser history, Safari, Chrome, WhatsApp, Gmail, Peekaboo, open, close, scroll, search, summarize, kholo, bhejo.",
+        ).strip()
+
         def _run_cpp() -> str:
             with _STT_LOCK:
                 try:
@@ -206,9 +211,9 @@ async def default_local_stt(wav_path: Path) -> str:
                             "-sns",
                             "-nf",
                             "-nth",
-                            "0.45",
+                            "0.62",
                             "--prompt",
-                            "Hey Jane, open WhatsApp, YouTube, Gmail, Project Exhibition, close, force quit, read chat, summarize messages, approve ticket, kholo, bhejo.",
+                            whisper_prompt,
                         ],
                         capture_output=True,
                         text=True,

@@ -4,6 +4,7 @@ import asyncio
 import json
 from contextlib import suppress
 from pathlib import Path
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -108,7 +109,11 @@ async def test_openclaw_client_chat_health_and_retry(tmp_path: Path) -> None:
         assert health["ok"] is True
         assert health["available_targets"] == ["openclaw/default"]
 
-        reply = await client.chat("List running apps", session_user="jane:esp32:hud1")
+        with patch(
+            "nanobot.jarvis.openclaw_backend.build_structured_voice_packet",
+            return_value="[SCREEN_STATE]\nfrontmost_app: Comet\n[USER_COMMAND]\nList running apps",
+        ):
+            reply = await client.chat("List running apps", session_user="jane:esp32:hud1")
         assert reply["ok"] is True
         assert reply["spoken"] == "Safari and Finder are open."
         assert attempts["post"] == 2
@@ -116,6 +121,7 @@ async def test_openclaw_client_chat_health_and_retry(tmp_path: Path) -> None:
         assert seen_headers.get("x-openclaw-message-channel") == "webchat"
         assert seen_payload["user"] == "jane:esp32:hud1"
         assert seen_payload["model"] == "openclaw/default"
+        assert "[SCREEN_STATE]" in seen_payload["messages"][0]["content"]
     finally:
         await client.aclose()
 
@@ -138,7 +144,7 @@ async def test_run_openclaw_voice_loop_publishes_outbound_tts(tmp_path: Path) ->
             },
         )
 
-    client = OpenClawGatewayClient(settings, transport=httpx.MockTransport(_handler))
+    client = OpenClawGatewayClient(settings, transport=httpx.MockTransport(_handler), inject_screen_context=False)
     bus = MessageBus()
     loop_task = asyncio.create_task(run_openclaw_voice_loop(bus, client=client))
     try:

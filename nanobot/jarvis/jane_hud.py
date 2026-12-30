@@ -55,7 +55,7 @@ def parse_wake_utterance(transcript: str, *, awake: bool = False) -> dict[str, A
     return {"woke": False, "keep_awake": False, "command": ""}
 
 
-def _run_ws_text_command(ws_url: str, command: str, *, total_timeout: float = 90.0) -> dict[str, Any]:
+def _run_ws_text_command(ws_url: str, command: str, *, total_timeout: float = 115.0) -> dict[str, Any]:
     """Send command to live JarvisCore WebSocket bridge and collect TTS reply + 16kHz PCM audio."""
 
     async def _send() -> dict[str, Any]:
@@ -375,9 +375,13 @@ JANE_HUD_HTML = r"""<!DOCTYPE html>
     let awake = false;
     let speaking = false;
     let flushing = false;
+    let cooldownUntil = 0;
+    let noiseFloorRms = 0.004;
     let audioCtx = null;
     let mediaStream = null;
     let processor = null;
+    let hpFilter = null;
+    let lpFilter = null;
     let chunks = [];
     let preRoll = [];
     let isSpeech = false;
@@ -415,12 +419,33 @@ JANE_HUD_HTML = r"""<!DOCTYPE html>
     }
 
     function encodeWav16k(floatSamples, srcRate) {
-      const ratio = srcRate / 16000;
+      const ratio = Math.max(1, srcRate / 16000);
       const outLen = Math.max(1, Math.floor(floatSamples.length / ratio));
+      const down = new Float32Array(outLen);
+      let mean = 0;
+      for (let i = 0; i < outLen; i++) {
+        const start = Math.floor(i * ratio);
+        const end = Math.min(floatSamples.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
+        let acc = 0;
+        for (let j = start; j < end; j++) acc += floatSamples[j];
+        const v = acc / (end - start);
+        down[i] = v;
+        mean += v;
+      }
+      mean /= outLen;
+      let peak = 0;
+      let sq = 0;
+      for (let i = 0; i < outLen; i++) {
+        down[i] -= mean;
+        const a = Math.abs(down[i]);
+        if (a > peak) peak = a;
+        sq += down[i] * down[i];
+      }
+      const rms = Math.sqrt(sq / outLen);
+      const gain = (peak > 0.01 && peak < 0.25 && rms > 0.005) ? Math.min(4.0, 0.55 / peak) : 1.0;
       const pcm = new Int16Array(outLen);
       for (let i = 0; i < outLen; i++) {
-        const idx = Math.min(floatSamples.length - 1, Math.floor(i * ratio));
-        const s = Math.max(-1, Math.min(1, floatSamples[idx]));
+        const s = Math.max(-1, Math.min(1, down[i] * gain));
         pcm[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
       }
       const buf = new ArrayBuffer(44 + pcm.byteLength);
@@ -452,6 +477,7 @@ JANE_HUD_HTML = r"""<!DOCTYPE html>
         const raw = atob(b64);
         const bytes = new Uint8Array(raw.length);
         for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+        const wavDurMs = Math.max(2000, ((Math.max(0, bytes.length - 44)) / 32000) * 1000);
         const blob = new Blob([bytes], { type: "audio/wav" });
         const url = URL.createObjectURL(blob);
         const audio = new Audio(url);
@@ -463,13 +489,14 @@ JANE_HUD_HTML = r"""<!DOCTYPE html>
             clearTimeout(timer);
             resolve();
           };
-          const timer = setTimeout(finish, 15000);
+          const timer = setTimeout(finish, Math.max(20000, wavDurMs + 5000));
           audio.onended = finish;
           audio.onerror = finish;
           audio.play().catch(finish);
         });
         URL.revokeObjectURL(url);
       } finally {
+        cooldownUntil = performance.now() + 550;
         speaking = false;
         if (running) {
           setHudState(awake ? "awake" : "standby", awake ? "Jane Awake — Speak Command" : "Listening for 'Hey Jane'", awake ? "LISTENING" : "HEY JANE");
@@ -485,7 +512,7 @@ JANE_HUD_HTML = r"""<!DOCTYPE html>
       const wav = encodeWav16k(samples, sampleRate);
       setHudState("thinking", "Processing speech...", "THINKING");
       const ac = new AbortController();
-      const fetchTimer = setTimeout(() => ac.abort(), 30000);
+      const fetchTimer = setTimeout(() => ac.abort(), 120000);
       try {
         const res = await fetch("/api/transcribe?awake=" + (awake ? "1" : "0"), {
           method: "POST",
@@ -539,6 +566,8 @@ JANE_HUD_HTML = r"""<!DOCTYPE html>
         running = false;
         resetVadBuffer();
         if (processor) processor.disconnect();
+        if (hpFilter) hpFilter.disconnect();
+        if (lpFilter) lpFilter.disconnect();
         if (mediaStream) mediaStream.getTracks().forEach((t) => t.stop());
         if (audioCtx) await audioCtx.close();
         micBtn.textContent = 'Start Voice ("Hey Jane")';
@@ -546,15 +575,33 @@ JANE_HUD_HTML = r"""<!DOCTYPE html>
         return;
       }
       try {
-        mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        mediaStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+            channelCount: 1,
+          },
+        });
         audioCtx = new AudioContext();
         if (audioCtx.state === "suspended") await audioCtx.resume();
         sampleRate = audioCtx.sampleRate;
+        noiseFloorRms = 0.004;
         const src = audioCtx.createMediaStreamSource(mediaStream);
+        hpFilter = audioCtx.createBiquadFilter();
+        hpFilter.type = "highpass";
+        hpFilter.frequency.value = 90;
+        hpFilter.Q.value = 0.7;
+        lpFilter = audioCtx.createBiquadFilter();
+        lpFilter.type = "lowpass";
+        lpFilter.frequency.value = 7400;
+        lpFilter.Q.value = 0.7;
         processor = audioCtx.createScriptProcessor(4096, 1, 1);
         const silentGain = audioCtx.createGain();
         silentGain.gain.value = 0;
-        src.connect(processor);
+        src.connect(hpFilter);
+        hpFilter.connect(lpFilter);
+        lpFilter.connect(processor);
         processor.connect(silentGain);
         silentGain.connect(audioCtx.destination);
         running = true;
@@ -562,20 +609,24 @@ JANE_HUD_HTML = r"""<!DOCTYPE html>
         setHudState("standby", "Listening for 'Hey Jane'", "HEY JANE");
 
         processor.onaudioprocess = (ev) => {
-          if (!running || speaking || flushing) return;
+          if (!running || speaking || flushing || performance.now() < cooldownUntil) return;
           const inp = ev.inputBuffer.getChannelData(0);
           drawWave(inp);
           let sum = 0;
           for (let i = 0; i < inp.length; i++) sum += inp[i] * inp[i];
           const rms = Math.sqrt(sum / inp.length);
           const frameMs = (inp.length / Math.max(8000, sampleRate)) * 1000;
-          const silenceFramesLimit = Math.max(12, Math.ceil(1650 / frameMs));
+          const silenceFramesLimit = Math.max(10, Math.ceil(1350 / frameMs));
           const maxSpeechFrames = Math.max(40, Math.ceil(18000 / frameMs));
 
+          const startThresh = Math.max(0.012, noiseFloorRms * 2.5);
+          const holdThresh = Math.max(0.007, noiseFloorRms * 1.65);
+
           if (!isSpeech) {
+            noiseFloorRms = Math.min(0.025, noiseFloorRms * 0.92 + rms * 0.08);
             preRoll.push(new Float32Array(inp));
             if (preRoll.length > 3) preRoll.shift();
-            if (rms > 0.015) {
+            if (rms > startThresh) {
               isSpeech = true;
               speechFrames = 1;
               silenceCount = 0;
@@ -588,7 +639,7 @@ JANE_HUD_HTML = r"""<!DOCTYPE html>
 
           chunks.push(new Float32Array(inp));
           totalSpeechFrames++;
-          if (rms > 0.009) {
+          if (rms > holdThresh) {
             speechFrames++;
             silenceCount = 0;
           } else {

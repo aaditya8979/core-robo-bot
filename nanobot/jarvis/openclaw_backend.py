@@ -15,6 +15,7 @@ from loguru import logger
 
 from nanobot.bus.events import OutboundMessage
 from nanobot.bus.queue import MessageBus
+from nanobot.jarvis.accessibility_helper import build_structured_voice_packet
 
 DEFAULT_OPENCLAW_CONFIG_PATH = Path.home() / ".openclaw" / "openclaw.json"
 
@@ -130,12 +131,14 @@ class OpenClawGatewayClient:
         self,
         settings: OpenClawGatewaySettings | None = None,
         *,
-        timeout_seconds: float = 95.0,
+        timeout_seconds: float = 110.0,
         transport: httpx.AsyncBaseTransport | None = None,
+        inject_screen_context: bool = True,
     ) -> None:
         self.settings = settings or load_openclaw_gateway_settings()
         self.timeout_seconds = timeout_seconds
         self._transport = transport
+        self.inject_screen_context = inject_screen_context
         self._client: httpx.AsyncClient | None = None
 
     def _get_client(self) -> httpx.AsyncClient:
@@ -186,18 +189,35 @@ class OpenClawGatewayClient:
                 **self.settings.safe_summary(),
             }
 
-    async def chat(self, prompt: str, *, session_user: str = "jane:default") -> dict[str, Any]:
+    async def chat(
+        self,
+        prompt: str,
+        *,
+        session_user: str = "jane:default",
+        inject_screen_context: bool | None = None,
+    ) -> dict[str, Any]:
         """Send a user utterance to OpenClaw's autonomous agent and return structured reply."""
         text_prompt = (prompt or "").strip()
         if not text_prompt:
             return {"ok": False, "reply": "", "spoken": "", "error": "empty prompt"}
+
+        should_inject = self.inject_screen_context if inject_screen_context is None else inject_screen_context
+        wire_prompt = text_prompt
+        if should_inject:
+            try:
+                wire_prompt = await asyncio.wait_for(
+                    asyncio.to_thread(build_structured_voice_packet, text_prompt),
+                    timeout=3.5,
+                )
+            except Exception as exc:
+                logger.debug("Structured screen context skipped: {}", exc)
 
         client = self._get_client()
         url = f"{self.settings.gateway_url}/v1/chat/completions"
         body = {
             "model": self.settings.model,
             "user": session_user,
-            "messages": [{"role": "user", "content": text_prompt}],
+            "messages": [{"role": "user", "content": wire_prompt}],
         }
 
         resp: httpx.Response | None = None
