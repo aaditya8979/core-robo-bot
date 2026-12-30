@@ -143,7 +143,7 @@ JANE_HUD_HTML = r"""<!DOCTYPE html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Jane — Active Voice Assistant</title>
+  <title>Jane — OpenClaw + Gemini Voice HUD</title>
   <style>
     :root {
       color-scheme: dark light;
@@ -625,7 +625,7 @@ JANE_HUD_HTML = r"""<!DOCTYPE html>
       if (!text) return;
       cmdInput.value = "";
       appendLog("You", text);
-      setHudState("thinking", "Executing via JarvisCore...", "THINKING");
+      setHudState("thinking", "Executing via OpenClaw + Gemini...", "THINKING");
       try {
         const res = await fetch("/api/command", {
           method: "POST",

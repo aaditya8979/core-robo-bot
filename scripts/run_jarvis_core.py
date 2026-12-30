@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -35,6 +36,11 @@ from nanobot.jarvis.fast_router import list_supported_fast_apps
 from nanobot.jarvis.jane_hud import make_jane_hud_server
 from nanobot.jarvis.local_voice import check_macos_tcc_readiness, run_local_voice_client
 from nanobot.jarvis.meeting_worker import MeetingWorkerQueue
+from nanobot.jarvis.openclaw_backend import (
+    OpenClawGatewayClient,
+    load_openclaw_gateway_settings,
+    run_openclaw_voice_loop,
+)
 from nanobot.providers.factory import load_provider_snapshot
 from nanobot.security.permission_gate import PermissionGate
 from nanobot.session.manager import SessionManager
@@ -59,6 +65,13 @@ async def _transcribe_with_local_fallback(wav_path: Path, *, config_path: Path |
     return ""
 
 
+def _resolve_backend(backend: str | None) -> str:
+    choice = (backend or "auto").strip().lower()
+    if choice in {"openclaw", "nanobot"}:
+        return choice
+    return "openclaw" if load_openclaw_gateway_settings().configured else "nanobot"
+
+
 async def _serve_bridge(
     host: str,
     port: int,
@@ -66,6 +79,7 @@ async def _serve_bridge(
     *,
     config_path: Path | None = None,
     serve_brain: bool = False,
+    backend: str = "auto",
 ) -> None:
     bus = MessageBus()
     workspace.mkdir(parents=True, exist_ok=True)
@@ -80,65 +94,75 @@ async def _serve_bridge(
     await bridge.start()
 
     loop: AgentLoop | None = None
+    oc_client: OpenClawGatewayClient | None = None
     loop_task: asyncio.Task[None] | None = None
     outbound_task: asyncio.Task[None] | None = None
 
+    def _extract_tts_payload(raw_text: str) -> tuple[str, str | None]:
+        clean = raw_text.strip()
+        ticket_id: str | None = None
+        if clean.startswith("{"):
+            try:
+                data = json.loads(clean)
+                if isinstance(data, dict):
+                    ticket_id = str(data.get("ticket_id")) if data.get("ticket_id") else None
+                    if ticket_id:
+                        return f"Confirmation required. Approve ticket {ticket_id} to continue.", ticket_id
+                    if data.get("ok") is True and data.get("action"):
+                        return f"Completed {data['action']}.", None
+                    if data.get("error_message"):
+                        return str(data["error_message"]), None
+            except Exception:
+                pass
+        m_tid = re.search(r"\bticket\s+([A-Fa-f0-9]{6})\b", clean)
+        if m_tid:
+            return clean, m_tid.group(1).upper()
+        return clean, None
+
+    async def _forward_outbound() -> None:
+        while True:
+            out = await bus.consume_outbound()
+            if getattr(out, "event", None) is not None:
+                continue
+            if not str(out.content or "").strip():
+                continue
+            if out.channel == "websocket" and str(out.chat_id).startswith("esp32:"):
+                dev_id = str(out.chat_id).split("esp32:", 1)[1]
+                spoken, ticket_id = _extract_tts_payload(out.content)
+                await bridge.send_reply(dev_id, spoken, ticket_id=ticket_id)
+
     if serve_brain:
-        cfg = load_config(config_path)
-        snap = load_provider_snapshot(config_path)
-        defaults = cfg.agents.defaults.model_copy(update={"workspace": str(workspace)})
-        resolver = ModelRuntimeResolver.from_provider(
-            snap.provider,
-            model=snap.model,
-            context_window_tokens=snap.context_window_tokens,
-        )
-        loop = AgentLoop(
-            bus=bus,
-            runtime_resolver=resolver,
-            settings=defaults,
-            context_builder=ContextBuilder(workspace, timezone=defaults.timezone),
-            session_manager=SessionManager(workspace),
-            tool_registry=ToolRegistry(),
-            restrict_to_workspace=cfg.tools.restrict_to_workspace,
-        )
-        register_default_tools(loop, tools_config=cfg.tools, network_config=cfg.network)
-
-        def _extract_tts_payload(raw_text: str) -> tuple[str, str | None]:
-            clean = raw_text.strip()
-            ticket_id: str | None = None
-            if clean.startswith("{"):
-                try:
-                    data = json.loads(clean)
-                    if isinstance(data, dict):
-                        ticket_id = str(data.get("ticket_id")) if data.get("ticket_id") else None
-                        if ticket_id:
-                            return f"Confirmation required. Approve ticket {ticket_id} to continue.", ticket_id
-                        if data.get("ok") is True and data.get("action"):
-                            return f"Completed {data['action']}.", None
-                        if data.get("error_message"):
-                            return str(data["error_message"]), None
-                except Exception:
-                    pass
-            m_tid = re.search(r"\bticket\s+([A-Fa-f0-9]{6})\b", clean)
-            if m_tid:
-                return clean, m_tid.group(1).upper()
-            return clean, None
-
-        async def _forward_outbound() -> None:
-            while True:
-                out = await bus.consume_outbound()
-                if getattr(out, "event", None) is not None:
-                    continue
-                if not str(out.content or "").strip():
-                    continue
-                if out.channel == "websocket" and str(out.chat_id).startswith("esp32:"):
-                    dev_id = str(out.chat_id).split("esp32:", 1)[1]
-                    spoken, ticket_id = _extract_tts_payload(out.content)
-                    await bridge.send_reply(dev_id, spoken, ticket_id=ticket_id)
-
-        loop_task = asyncio.create_task(loop.run())
-        outbound_task = asyncio.create_task(_forward_outbound())
-        print(f"JarvisCore Brain + ESP32 Bridge live on ws://{host}:{port} (model={snap.model})")
+        selected_backend = _resolve_backend(backend)
+        if selected_backend == "openclaw":
+            oc_client = OpenClawGatewayClient()
+            loop_task = asyncio.create_task(run_openclaw_voice_loop(bus, client=oc_client))
+            outbound_task = asyncio.create_task(_forward_outbound())
+            print(
+                f"JarvisCore OpenClaw Voice Bridge live on ws://{host}:{port} "
+                f"(gateway={oc_client.settings.gateway_url}, model={oc_client.settings.primary_model})"
+            )
+        else:
+            cfg = load_config(config_path)
+            snap = load_provider_snapshot(config_path)
+            defaults = cfg.agents.defaults.model_copy(update={"workspace": str(workspace)})
+            resolver = ModelRuntimeResolver.from_provider(
+                snap.provider,
+                model=snap.model,
+                context_window_tokens=snap.context_window_tokens,
+            )
+            loop = AgentLoop(
+                bus=bus,
+                runtime_resolver=resolver,
+                settings=defaults,
+                context_builder=ContextBuilder(workspace, timezone=defaults.timezone),
+                session_manager=SessionManager(workspace),
+                tool_registry=ToolRegistry(),
+                restrict_to_workspace=cfg.tools.restrict_to_workspace,
+            )
+            register_default_tools(loop, tools_config=cfg.tools, network_config=cfg.network)
+            loop_task = asyncio.create_task(loop.run())
+            outbound_task = asyncio.create_task(_forward_outbound())
+            print(f"JarvisCore Brain + ESP32 Bridge live on ws://{host}:{port} (model={snap.model})")
     else:
         print(f"JarvisCore ESP32 Bridge live on ws://{host}:{port} (bridge-only mode, Ctrl+C to stop)")
 
@@ -153,6 +177,8 @@ async def _serve_bridge(
     finally:
         if loop is not None:
             loop.stop()
+        if oc_client is not None:
+            await oc_client.aclose()
         for task in (loop_task, outbound_task):
             if task is not None and not task.done():
                 task.cancel()
@@ -177,11 +203,12 @@ def _print_workspace_stats(workspace: Path) -> None:
     print(json.dumps(report, indent=2))
 
 
-def _http_health_ok(url: str) -> bool:
+def _http_health_ok(url: str, *, headers: dict[str, str] | None = None) -> bool:
     import urllib.request
 
     try:
-        with urllib.request.urlopen(url, timeout=1.5) as resp:
+        req = urllib.request.Request(url, headers=headers or {})
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
             return resp.status == 200
     except Exception:
         return False
@@ -206,15 +233,28 @@ def _run_terminal_activator(
     ui_port: int,
     mic_device: str,
     hands_free: bool,
+    backend: str = "auto",
 ) -> None:
     """Activate configured brain + JarvisCore (8766) + Jane HUD (8767) and attach Terminal Voice HUD."""
     tcc = check_macos_tcc_readiness()
-    primary_provider, primary_model = _config_primary_provider(cfg_path)
-    needs_local_8088 = primary_provider in ("vllm", "dual_brain")
-    print(
-        f"[terminal] Host={tcc.get('host_app')} | Provider={primary_provider}:{primary_model or '-'} | TCC={json.dumps(tcc)}",
-        flush=True,
-    )
+    selected_backend = _resolve_backend(backend)
+    oc_cfg = load_openclaw_gateway_settings()
+    if selected_backend == "openclaw":
+        needs_local_8088 = False
+        gw_headers = {"Authorization": f"Bearer {oc_cfg.token}"} if oc_cfg.token else None
+        gw_ok = _http_health_ok(f"{oc_cfg.gateway_url}/v1/models", headers=gw_headers)
+        print(
+            f"[terminal] Host={tcc.get('host_app')} | Backend=openclaw ({'live' if gw_ok else 'unreachable'}) "
+            f"| Model={oc_cfg.primary_model} | Peekaboo={bool(shutil.which('peekaboo'))} | TCC={json.dumps(tcc)}",
+            flush=True,
+        )
+    else:
+        primary_provider, primary_model = _config_primary_provider(cfg_path)
+        needs_local_8088 = primary_provider in ("vllm", "dual_brain")
+        print(
+            f"[terminal] Host={tcc.get('host_app')} | Backend=nanobot | Provider={primary_provider}:{primary_model or '-'} | TCC={json.dumps(tcc)}",
+            flush=True,
+        )
     log_dir = ws / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     spawned: list[subprocess.Popen[bytes]] = []
@@ -262,6 +302,8 @@ def _run_terminal_activator(
                 "-u",
                 str(Path(__file__).resolve()),
                 "--serve-brain",
+                "--backend",
+                selected_backend,
                 "--port",
                 str(port),
                 "--workspace",
@@ -319,7 +361,13 @@ def main() -> None:
     parser.add_argument("--config", help="Path to nanobot/jarvis JSON config file")
     parser.add_argument("--terminal", action="store_true", help="One-command terminal activator: ensures 8088/8766/8767 are live and opens Terminal Jane HUD")
     parser.add_argument("--doctor", action="store_true", help="Print macOS TCC permissions and local audio/model readiness diagnostics")
-    parser.add_argument("--serve-brain", action="store_true", help="Run full AgentLoop Brain + ESP32 bridge daemon")
+    parser.add_argument("--serve-brain", action="store_true", help="Run full Brain + ESP32 voice bridge daemon")
+    parser.add_argument(
+        "--backend",
+        choices=["auto", "openclaw", "nanobot"],
+        default="auto",
+        help="Brain backend engine (auto uses OpenClaw Gateway when configured)",
+    )
     parser.add_argument("--local-voice", action="store_true", help="Use local computer microphone & speaker instead of ESP32")
     parser.add_argument("--jane-ui", action="store_true", help="Serve visible 'Hey Jane' Wake-Word Voice HUD web UI")
     parser.add_argument("--ui-port", type=int, default=8767, help="Port for --jane-ui HUD server")
@@ -359,7 +407,12 @@ def main() -> None:
 
     ws = Path(args.workspace)
     if args.doctor:
-        print(json.dumps(check_macos_tcc_readiness(), indent=2))
+        report = {
+            **check_macos_tcc_readiness(),
+            "openclaw": load_openclaw_gateway_settings().safe_summary(),
+            "peekaboo": shutil.which("peekaboo"),
+        }
+        print(json.dumps(report, indent=2))
         return
     if args.stats:
         _print_workspace_stats(ws)
@@ -381,6 +434,7 @@ def main() -> None:
                 ui_port=args.ui_port,
                 mic_device=args.mic_device,
                 hands_free=bool(args.hands_free),
+                backend=args.backend,
             )
             return
         if args.jane_ui:
@@ -404,6 +458,7 @@ def main() -> None:
                     ws,
                     config_path=cfg_path,
                     serve_brain=bool(args.serve_brain),
+                    backend=args.backend,
                 )
             )
     except KeyboardInterrupt:

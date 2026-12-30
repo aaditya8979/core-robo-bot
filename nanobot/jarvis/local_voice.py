@@ -397,10 +397,10 @@ async def run_local_voice_client(
         await asyncio.wait_for(ws.send(json.dumps({"type": "hello", "device_id": device_id})), timeout=5.0)
         hello = await _recv_json(ws, timeout=10.0)
         print(
-            f"\n=== JANE TERMINAL ACTIVATED ({hello.get('session_id')}) ===\n"
+            f"\n=== JANE TERMINAL ACTIVATED ({hello.get('session_id')} | OpenClaw + Gemini) ===\n"
             f"Bridge: {ws_url} | Mode: {'Hands-Free VAD' if hands_free else 'Push-to-Talk + Typed'} | "
             f"Wake Word: {wake_word or 'off'}\n"
-            "=========================================================",
+            "======================================================================",
             flush=True,
         )
 
