@@ -516,8 +516,16 @@ def wait_for_screen_ready(
                 if tab_match:
                     break
 
-        loading_hint = "loading" in front_win.lower() or (
-            tab_match is not None and tab_match.get("title", "").lower() in {"", "untitled", "loading..."}
+        loading_hint = (
+            "loading" in front_win.lower()
+            or "just a moment" in front_win.lower()
+            or (
+                tab_match is not None
+                and (
+                    tab_match.get("title", "").lower() in {"", "untitled", "loading...", "just a moment..."}
+                    or is_invalid_page_title(tab_match.get("title", ""))
+                )
+            )
         )
 
         # Safari exposes document.readyState directly when JS from Apple Events is enabled
@@ -653,45 +661,103 @@ def close_app_and_wait(app_name: str, *, timeout: float = 5.0) -> dict[str, Any]
     return {"ok": True, "closed": clean}
 
 
+def extract_pdf_text(
+    query_or_path: str,
+    *,
+    max_pages: int = 4,
+    max_chars: int = 2400,
+    search_roots: tuple[Path, ...] | None = None,
+) -> dict[str, Any]:
+    """Find a matching PDF locally (shallow search) and extract bounded text via pypdf cleanly."""
+    clean = (query_or_path or "").strip()
+    target_path: Path | None = None
+    p_cand = Path(clean).expanduser()
+    if p_cand.is_file() and p_cand.suffix.lower() == ".pdf":
+        target_path = p_cand
+    else:
+        for hit in discover_local_targets(clean, search_roots=search_roots, limit=8):
+            hp = Path(hit)
+            if hp.is_file() and hp.suffix.lower() == ".pdf":
+                target_path = hp
+                break
+    if target_path is None:
+        return {"ok": False, "error": f"No PDF matching '{clean}' found in Downloads, Desktop, or Documents."}
+
+    try:
+        import pypdf
+
+        reader = pypdf.PdfReader(str(target_path))
+        chunks: list[str] = []
+        total = 0
+        for page in reader.pages[:max_pages]:
+            txt = " ".join((page.extract_text() or "").split())
+            if not txt:
+                continue
+            rem = max_chars - total
+            if rem <= 0:
+                break
+            chunks.append(txt[:rem])
+            total += len(chunks[-1])
+        combined = "\n".join(chunks).strip()
+        if not combined:
+            return {"ok": False, "path": str(target_path), "error": "PDF contains no extractable text (possibly scanned images)."}
+        return {
+            "ok": True,
+            "path": str(target_path),
+            "name": target_path.name,
+            "pages_total": len(reader.pages),
+            "text": combined[:max_chars],
+        }
+    except Exception as exc:
+        return {"ok": False, "path": str(target_path), "error": str(exc)}
+
+
 def build_structured_voice_packet(
     user_prompt: str,
     *,
     recent_turns: list[str] | None = None,
     last_urls: list[str] | None = None,
 ) -> str:
-    """Build an ultra-compact structured packet (~300-650 chars) to minimize LLM tokens & latency."""
+    """Build an ultra-compact structured packet (~220-650 chars, or bounded PDF excerpt) to minimize tokens."""
     prompt_clean = (user_prompt or "").strip()
     state = get_present_screen_state()
     running_str = ", ".join(state.get("running_apps") or []) or "unknown"
     preferred_browser = pick_preferred_browser(state.get("running_apps"), state.get("frontmost_app", ""))
 
+    low = prompt_clean.lower()
     tab_lines: list[str] = []
-    for b_name, tabs in (state.get("open_tabs") or {}).items():
-        for t in tabs:
-            if "127.0.0.1:8767" in t.get("url", ""):
-                continue
-            tab_lines.append(f"{b_name}:{t['title'][:45]}({t['url'][:80]})")
+    if any(k in low for k in ("tab", "browser", "comet", "comment", "safari", "chrome", "movie", "opened", "open", "page", "leetcode", "codeforces")):
+        for b_name, tabs in (state.get("open_tabs") or {}).items():
+            for t in tabs:
+                if "127.0.0.1:8767" in t.get("url", ""):
+                    continue
+                tab_lines.append(f"{b_name}:{t['title'][:40]}({t['url'][:70]})")
+                if len(tab_lines) >= 4:
+                    break
             if len(tab_lines) >= 4:
                 break
-        if len(tab_lines) >= 4:
-            break
 
     history_lines: list[str] = []
     pr_lines: list[str] = []
     local_matches: list[str] = []
-    low = prompt_clean.lower()
+    pdf_block = ""
 
-    if "github" in low and any(k in low for k in ("pr", "pull", "merge")):
+    if any(k in low for k in ("pdf", "report", "document", "analyze", "analyse", "brief")):
+        pdf_res = extract_pdf_text(prompt_clean, max_pages=4, max_chars=2200)
+        if pdf_res.get("ok"):
+            pdf_block = f"[PDF {pdf_res['name']} ({pdf_res['pages_total']}p)] {pdf_res['text']}"
+        else:
+            local_matches = discover_local_targets(prompt_clean, limit=3)
+    elif "github" in low and any(k in low for k in ("pr", "pull", "merge")):
         for pr in search_github_prs(state="merged" if "merge" in low else "all", limit=4):
             pr_lines.append(f"{pr['title'][:55]}({pr['url']})")
     elif _WEB_HISTORY_HINT_RE.search(prompt_clean):
         for h in search_browser_history(prompt_clean, limit=4):
-            history_lines.append(f"{h['title'][:50] or h['browser']}->{h['url'][:90]}")
+            history_lines.append(f"{h['title'][:45] or h['browser']}->{h['url'][:80]}")
         local_matches = discover_local_targets(prompt_clean, limit=3)
 
-    helper_cmd = f"{sys.executable} {Path(__file__).resolve()}"
     lines = [
-        f"[SCREEN] app={state.get('frontmost_app') or '?'} win={state.get('frontmost_window', '')[:60]} browser={preferred_browser} apps={running_str}",
+        f"[SCREEN] app={state.get('frontmost_app') or '?'} win={state.get('frontmost_window', '')[:50]} browser={preferred_browser} apps={running_str}",
     ]
     if tab_lines:
         lines.append("[TABS] " + " | ".join(tab_lines))
@@ -702,11 +768,11 @@ def build_structured_voice_packet(
     if local_matches:
         lines.append("[LOCAL] " + ", ".join(local_matches))
     if last_urls:
-        lines.append("[LAST_URLS] " + " | ".join(last_urls[:4]))
+        lines.append("[LAST_URLS] " + " | ".join(last_urls[:3]))
     if recent_turns:
         lines.append("[CTX] " + " / ".join(recent_turns[-2:]))
-    lines.append(f"[CMD_HELPER] {helper_cmd} (open-and-wait|history|github-prs|present-state)")
-    lines.append("[RULE] Reply in 1-2 short plain sentences. Never call find ~ or grep ~.")
+    if pdf_block:
+        lines.append(pdf_block)
     lines.append(f"[USER] {prompt_clean}")
     return "\n".join(lines)
 
@@ -732,6 +798,11 @@ def _cli_main() -> None:
     p_gh.add_argument("--state", default="merged", choices=["merged", "open", "closed", "all"])
     p_gh.add_argument("--limit", type=int, default=6)
 
+    p_pdf = sub.add_parser("read-pdf", help="Find matching PDF locally and extract bounded text via pypdf")
+    p_pdf.add_argument("query")
+    p_pdf.add_argument("--pages", type=int, default=4)
+    p_pdf.add_argument("--max-chars", type=int, default=2400)
+
     p_wait = sub.add_parser("wait-ready", help="Wait for an app/tab on screen to finish loading")
     p_wait.add_argument("--app", default="")
     p_wait.add_argument("--url-contains", default="")
@@ -749,6 +820,8 @@ def _cli_main() -> None:
             print(json.dumps(open_and_wait(args.targets[0], browser=args.browser, timeout=args.timeout), ensure_ascii=False, indent=2))
         else:
             print(json.dumps(open_many_and_wait(args.targets, browser=args.browser, timeout=args.timeout), ensure_ascii=False, indent=2))
+    elif args.cmd == "read-pdf":
+        print(json.dumps(extract_pdf_text(args.query, max_pages=args.pages, max_chars=args.max_chars), ensure_ascii=False, indent=2))
     elif args.cmd == "wait-ready":
         print(json.dumps(wait_for_screen_ready(app=args.app, url_contains=args.url_contains, timeout=args.timeout), ensure_ascii=False, indent=2))
 

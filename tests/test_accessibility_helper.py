@@ -9,6 +9,7 @@ from nanobot.jarvis.accessibility_helper import (
     build_structured_voice_packet,
     discover_local_targets,
     expand_search_terms,
+    extract_pdf_text,
     open_and_wait,
     pick_preferred_browser,
     search_browser_history,
@@ -119,8 +120,34 @@ def test_build_structured_voice_packet_is_compact_and_structured() -> None:
         packet = build_structured_voice_packet("open Sinky from my comment history")
 
     assert "[SCREEN]" in packet
-    assert "[CMD_HELPER]" in packet
     assert "[USER]" in packet
     assert "https://syncy-tau.vercel.app/" in packet
-    assert len(packet) < 1200
+    assert len(packet) < 850
     assert json.loads(json.dumps({"packet_ok": True}))["packet_ok"] is True
+
+
+def test_extract_pdf_text_and_compact_pdf_packet(tmp_path: Path) -> None:
+    pdf_path = tmp_path / "BloodBridge_Project_Report.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4\n%fake")
+
+    class _FakePage:
+        def extract_text(self) -> str:
+            return "BloodBridge connects emergency blood donors with hospitals."
+
+    class _FakeReader:
+        pages = [_FakePage()]
+
+    with (
+        patch("nanobot.jarvis.accessibility_helper.discover_local_targets", return_value=[str(pdf_path)]),
+        patch("pypdf.PdfReader", return_value=_FakeReader()),
+    ):
+        extracted = extract_pdf_text("analyze BloodBridge PDF", max_pages=2, max_chars=500)
+        assert extracted["ok"] is True and "donors" in extracted["text"]
+
+        with patch(
+            "nanobot.jarvis.accessibility_helper.get_present_screen_state",
+            return_value={"frontmost_app": "Comet", "frontmost_window": "HUD", "running_apps": ["Comet"], "open_tabs": {}},
+        ):
+            pkt = build_structured_voice_packet("explain BloodBridge PDF in brief")
+    assert "[PDF BloodBridge_Project_Report.pdf (1p)]" in pkt
+    assert "donors" in pkt

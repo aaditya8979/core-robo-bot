@@ -9,6 +9,7 @@ from typing import Any
 
 from nanobot.jarvis.accessibility_helper import (
     close_app_and_wait,
+    get_open_browser_tabs,
     get_present_screen_state,
     open_and_wait,
     open_many_and_wait,
@@ -81,6 +82,14 @@ _CLOSE_APP_RE = re.compile(
     r"^(?:please\s+)?(?:close|quit|force\s+quit)\s+(?:the\s+)?([a-zA-Z0-9 ._-]{2,40})[\s.!?,]*$",
     re.IGNORECASE,
 )
+_OPEN_TABS_LIST_RE = re.compile(
+    r"\b(?:all\s+(?:the\s+)?tabs|tabs?\s+(?:are\s+)?(?:currently\s+)?open(?:ed)?|currently\s+open(?:ed)?\s+tabs?)\b",
+    re.IGNORECASE,
+)
+_MOVIE_TAB_RE = re.compile(
+    r"\b(?:what|which)\s+(?:sort\s+of\s+)?(?:movie|streaming|video|film)\b.{0,30}\b(?:tab|open(?:ed)?|browser)\b",
+    re.IGNORECASE,
+)
 _OPEN_TARGET_RE = re.compile(
     r"^(?:please\s+)?(?:can\s+you\s+(?:please\s+)?)?(?:open|launch|start)\s+(?:the\s+|my\s+)?(.+?)[\s.!?,]*$",
     re.IGNORECASE,
@@ -136,6 +145,43 @@ def try_fast_voice_action(prompt: str, memory: VoiceSessionMemory) -> dict[str, 
         reply = f"The active app is {app}, showing {win}." if win else f"The active app is {app}."
         memory.record(text, reply)
         return {"ok": True, "reply": reply, "spoken": reply, "fast_local": "active_app", "model": "local/fast"}
+
+    # 1b. Browser open tabs summary (<150ms, 0 tokens)
+    if _OPEN_TABS_LIST_RE.search(text):
+        low = text.lower()
+        target_browser = (
+            ["Safari"] if "safari" in low else (["Google Chrome"] if "chrome" in low else ["Comet", "Safari", "Google Chrome"])
+        )
+        tabs_map = get_open_browser_tabs(target_browser, limit_per_browser=60)
+        flat = [t for b_tabs in tabs_map.values() for t in b_tabs if "127.0.0.1:8767" not in t.get("url", "")]
+        if not flat:
+            reply = "No open browser tabs were detected."
+            return {"ok": False, "reply": reply, "spoken": reply, "fast_local": "open_tabs"}
+        samples = "; ".join((t.get("title") or t.get("url"))[:45] for t in flat[:5])
+        browser_label = ", ".join(tabs_map.keys())
+        reply = f"You have {len(flat)} tabs open in {browser_label}, including {samples}."
+        memory.record(text, reply, urls=[t["url"] for t in flat[:6]])
+        return {"ok": True, "reply": reply, "spoken": reply, "fast_local": "open_tabs", "model": "local/fast"}
+
+    # 1c. Identify movie/streaming tab directly from open browser tabs (<120ms, 0 tokens)
+    if _MOVIE_TAB_RE.search(text):
+        tabs_map = get_open_browser_tabs(["Comet", "Safari", "Google Chrome"], limit_per_browser=50)
+        flat = [t for b_tabs in tabs_map.values() for t in b_tabs]
+
+        def _movie_score(tab: dict[str, str]) -> int:
+            blob = (tab.get("title", "") + " " + tab.get("url", "")).lower()
+            if any(k in blob for k in ("hdplay", "netflix", "primevideo", "hotstar", "imdb", "v4cam", "tt2", "movie", "film", "cinema")):
+                return 3
+            if any(k in blob for k in ("stream", "/watch/")) and "youtube.com" not in blob:
+                return 2
+            return 1 if "youtube.com/watch" in blob else 0
+
+        ranked = sorted(((t, _movie_score(t)) for t in flat), key=lambda kv: kv[1], reverse=True)
+        if ranked and ranked[0][1] > 0:
+            t0 = ranked[0][0]
+            reply = f"Your open movie tab is {t0.get('title') or t0.get('url')}."
+            memory.record(text, reply, urls=[t0["url"]])
+            return {"ok": True, "reply": reply, "spoken": reply, "fast_local": "movie_tab", "model": "local/fast"}
 
     # 2. YouTube history exploration (<150ms, 0 tokens)
     if _YT_HISTORY_RE.search(text):

@@ -84,6 +84,22 @@ def test_fast_voice_actions_youtube_history_and_syncy() -> None:
     assert syncy is not None and syncy["ok"] is True and "Syncy" in syncy["reply"]
 
 
+def test_fast_voice_actions_tabs_and_movie_tab() -> None:
+    mem = VoiceSessionMemory()
+    fake_tabs = {
+        "Comet": [
+            {"title": "Avengers: Doomsday *V4Cam — HDPlay4u", "url": "https://hdplay4u.net/watch/tt21357150"},
+            {"title": "Squares of a Sorted Array - LeetCode", "url": "https://leetcode.com/problems/squares/"},
+        ]
+    }
+    with patch("nanobot.jarvis.fast_voice_actions.get_open_browser_tabs", return_value=fake_tabs):
+        tabs_res = try_fast_voice_action("check all tabs currently opened in my Comet", mem)
+        movie_res = try_fast_voice_action("what sort of movie is currently opened in my tab?", mem)
+
+    assert tabs_res is not None and tabs_res["ok"] is True and "2 tabs open in Comet" in tabs_res["reply"]
+    assert movie_res is not None and movie_res["ok"] is True and "Avengers: Doomsday" in movie_res["reply"]
+
+
 @pytest.mark.asyncio
 async def test_openclaw_client_handles_empty_reply_and_429_cleanly(tmp_path) -> None:
     cfg = tmp_path / "openclaw.json"
